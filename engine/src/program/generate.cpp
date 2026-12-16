@@ -11272,6 +11272,9 @@ int main(int argc, char** argv) {
     std::vector<int32_t> ep_h_res1;
     std::vector<uint8_t> ep_hand;
     strata::core::VerifyEp ep_cfg;
+    int32_t* ep_d_res1 = nullptr;                                  // card 1's device copy of ep_h_res1
+    std::vector<std::pair<int32_t, int32_t>> ep_hand_cold;         // the hand-off experts, least valuable (deepest rank) first
+    size_t ep_hand_next = 0;
     if (o.ep_device >= 1) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         int ndev = 0;
@@ -11343,6 +11346,7 @@ int main(int argc, char** argv) {
                 pick.emplace_back((int32_t) l, e);
                 on1[i] = 1;
                 ep_hand[i] = 1;
+                ep_hand_cold.emplace_back((int32_t) l, e);
                 used += b256(l, e);
                 ++handed;
             }
@@ -11418,6 +11422,8 @@ int main(int argc, char** argv) {
                       cudaMemcpy(d_off1, ep_cache->slot_offsets(), ns * 8, cudaMemcpyHostToDevice) == cudaSuccess;
             }
             if (!okt) { (void) cudaGetLastError(); std::fprintf(stderr, "strata generate: --ep-device: tables\n"); return 1; }
+            std::reverse(ep_hand_cold.begin(), ep_hand_cold.end());   // dealt hottest first: the coldest are last
+            ep_d_res1 = d_res1;
             ep_cfg.device = o.ep_device;
             ep_cfg.res1 = d_res1;
             ep_cfg.h_res1 = ep_h_res1.data();
@@ -11425,6 +11431,56 @@ int main(int argc, char** argv) {
             ep_cfg.slot_off1 = d_off1;
             ep_cfg.blob1 = (int64_t) lay.max_blob;
             ep_cfg.h_hand = ep_hand.data();
+            const int64_t E1 = E;
+            const int ep_dev = o.ep_device;
+            ep_cfg.cover = [&ep_cache, &ep_h_res1, &ep_hand, &ep_hand_cold, &ep_hand_next, &ep_d_res1, srcp, E1, ep_dev](
+                               const std::vector<std::pair<int32_t, int32_t>>& need,
+                               std::vector<std::pair<int32_t, int32_t>>& victims, std::string& e) -> bool {
+                const auto& ly = strata::kernels::cpu::expert_layout();
+                strata::core::OnDevice od(ep_dev);
+                cudaStream_t fs = nullptr;
+                if (cudaStreamCreateWithFlags(&fs, cudaStreamNonBlocking) != cudaSuccess) { (void) cudaGetLastError(); e = "stream"; return false; }
+                bool all = true;
+                for (const auto& nd : need) {
+                    const uint64_t nb = (uint64_t) ly.blob_bytes(nd.first, nd.second);
+                    // the coldest hand-off expert whose slot is large enough
+                    size_t k = ep_hand_next;
+                    for (; k < ep_hand_cold.size(); ++k) {
+                        const auto& v = ep_hand_cold[k];
+                        const size_t vi = (size_t) v.first * (size_t) E1 + (size_t) v.second;
+                        if (!ep_hand[vi]) continue;
+                        const int32_t vs = ep_h_res1[vi];
+                        if (vs >= 0 && ep_cache->slot_capacity(vs) >= (size_t) nb) break;
+                    }
+                    if (k >= ep_hand_cold.size()) { all = false; e = "no hand-off slot left on card 1"; break; }
+                    const auto v = ep_hand_cold[k];
+                    if (k == ep_hand_next) ++ep_hand_next;
+                    const size_t vi = (size_t) v.first * (size_t) E1 + (size_t) v.second;
+                    const size_t ni = (size_t) nd.first * (size_t) E1 + (size_t) nd.second;
+                    const int32_t slot = ep_h_res1[vi];
+                    strata::core::BlobPart bp[4];
+                    const int np = srcp->blob_parts(nd.first, nd.second, bp);
+                    bool okf = false;
+                    if (np > 0) okf = ep_cache->fill_slot_parts(slot, bp, np, fs, e);
+                    else {
+                        const uint8_t* b = srcp->blob(nd.first, nd.second);
+                        okf = b != nullptr && cudaMemcpyAsync(ep_cache->device_slot(slot), b, (size_t) nb, cudaMemcpyHostToDevice, fs) == cudaSuccess;
+                    }
+                    if (!okf || cudaStreamSynchronize(fs) != cudaSuccess) { (void) cudaGetLastError(); all = false; if (e.empty()) e = "fill"; break; }
+                    ep_cache->replace_any(v.first, v.second, nd.first, nd.second);
+                    ep_hand[vi] = 0;
+                    ep_h_res1[vi] = -1;
+                    ep_h_res1[ni] = slot;
+                    const int32_t minus1 = -1;
+                    if (cudaMemcpy(ep_d_res1 + vi, &minus1, 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                        cudaMemcpy(ep_d_res1 + ni, &slot, 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        (void) cudaGetLastError(); all = false; e = "table"; break;
+                    }
+                    victims.push_back(v);
+                }
+                cudaStreamDestroy(fs);
+                return all;
+            };
         }
         int64_t uncovered = 0;
         for (int64_t l = 0; l < L; ++l)

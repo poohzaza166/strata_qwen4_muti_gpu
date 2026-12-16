@@ -112,6 +112,11 @@ struct VerifyEp {
     const unsigned long long* slot_off1 = nullptr;    ///< card 1's per-slot byte offsets (device table on card 1), or null
     int64_t blob1 = 0;
     const uint8_t* h_hand = nullptr;                  ///< host [n_layers * n_expert]: 1 = card 1 computes it in decode
+    /// Called between windows with the (layer, expert) pairs on neither card: loads them on card 1 in the slots of
+    /// hand-off experts (card 0 still holds those), updates card 1's tables (h_res1 too) and returns the hand-offs it
+    /// gave up in `victims`.  False: it could not cover them all (the window falls back to the doorbell graph).
+    std::function<bool(const std::vector<std::pair<int32_t, int32_t>>& need,
+                       std::vector<std::pair<int32_t, int32_t>>& victims, std::string& err)> cover;
 };
 
 class Verifier {
@@ -938,6 +943,8 @@ private:
     bool record_peer_graph(int T, std::string& err);
     bool ep_launch(int T, int sel, bool use_ar, std::string& err);
     bool ep_check(std::string& err);
+    void ep_cover();
+    std::vector<uint8_t> ep_hand_h_;
     uint8_t* ep_inbox_ = nullptr;     // mapped: per ring, ids | w | xq | xs
     float* ep_ret_ = nullptr;         // mapped: per ring, n_tok x n_embd
     uint32_t* ep_flags_ = nullptr;    // mapped: per ring, flag_in at +0, flag_ret at +16 (words)
