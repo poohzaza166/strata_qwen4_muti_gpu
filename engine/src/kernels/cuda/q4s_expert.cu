@@ -2132,7 +2132,266 @@ k_q4s_grouped_q8(const unsigned long long* __restrict__ grp_ptr, const int32_t* 
     }
 }
 
-constexpr int kQ8GuRpw = 2, kQ8DnRpw = 4, kQ8Warps = 4;   // bench_q4s.cu: "v3 gu 2x4 dn 4x4"
+// qwen4-tp v6 (bench_q4s.cu): 80-128 registers in place of 255, 16-byte staged rows, both codebooks resident
+// ---- v5: v3 with cheaper decoding: 8-byte codebook lookups (one LDS.64 instead of two LDS.32), 16-bit payload
+// loads, the sub-scale as one multiply (the int8 path is not bit-exact anyway)
+template <int C>
+__device__ __forceinline__ void unpack8_fast(const uint8_t* blk, int lane, const uint32_t* tab, uint32_t& w0, uint32_t& w1) {
+    const uint8_t* pl = blk + 6;
+    if constexpr (C == 7) {
+        const uint32_t v = *reinterpret_cast<const uint16_t*>(pl + 2 * lane);
+        const uint2 m = reinterpret_cast<const uint2*>(tab)[v & 0xFFu];
+        const uint32_t sg = v >> 8;
+        const uint32_t n0 = (((sg & 15u) * 0x00204081u) & 0x01010101u) * 255u;
+        const uint32_t n1 = ((((sg >> 4) & 15u) * 0x00204081u) & 0x01010101u) * 255u;
+        w0 = swar_sub4(m.x ^ n0, n0);
+        w1 = swar_sub4(m.y ^ n1, n1);
+    } else if constexpr (C == 1) {
+        const int p = 8 * lane;
+        const int k0 = p / 5;
+        const int o = p - 5 * k0;
+        const uint2 a = reinterpret_cast<const uint2*>(tab)[pl[k0]];
+        const uint2 b = reinterpret_cast<const uint2*>(tab)[pl[k0 + 1]];
+        const uint2 c = reinterpret_cast<const uint2*>(tab)[pl[k0 + 2]];
+        const uint64_t u0 = (uint64_t) a.x | ((uint64_t) a.y << 32);
+        const uint64_t u1 = (uint64_t) b.x | ((uint64_t) b.y << 32);
+        const uint64_t u2 = (uint64_t) c.x | ((uint64_t) c.y << 32);
+        const uint64_t lo = u0 | (u1 << 40);
+        const uint64_t hi = (u1 >> 24) | (u2 << 16);
+        const uint64_t win = (lo >> (8 * o)) | ((hi << (63 - 8 * o)) << 1);
+        w0 = (uint32_t) win;
+        w1 = (uint32_t) (win >> 32);
+    } else {
+        unpack8<C>(blk, lane, tab, w0, w1);
+    }
+}
+
+template <bool DN, int C, int NSB, int RPW>
+__device__ __forceinline__ void gemv5_rows(const uint8_t* __restrict__ wbase, int row0, int rows,
+                                           const int32_t* __restrict__ ent_dst, const int32_t* __restrict__ ent_tok,
+                                           const int8_t* __restrict__ xq, const float* __restrict__ xs, float* __restrict__ out,
+                                           int s0, int s1, const uint32_t* s_tab, int lane) {
+    constexpr int SBB = sb_bytes(C);
+    constexpr int K = NSB * 256;
+    constexpr bool SGN = code_signed(C);
+    constexpr int HALF2 = (int) (2.0f * sk_half(C));
+    constexpr float INV = SGN ? (1.0f / 255.0f) : (0.5f / 255.0f);   // the sub-scale byte / 255 (x 0.5 for the 2u - c codes)
+    const int g_sub = lane >> 3;
+    const int idx0 = lane * 8;
+    for (int e0 = s0; e0 < s1; e0 += 4) {
+        const int cnt = min(4, s1 - e0);
+        const int t0 = DN ? (e0 + 0) : ent_tok[e0 + 0];
+        const int t1 = (cnt > 1) ? (DN ? (e0 + 1) : ent_tok[e0 + 1]) : t0;
+        const int t2 = (cnt > 2) ? (DN ? (e0 + 2) : ent_tok[e0 + 2]) : t0;
+        const int t3 = (cnt > 3) ? (DN ? (e0 + 3) : ent_tok[e0 + 3]) : t0;
+        float a[RPW][4];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) { a[r][0] = 0.0f; a[r][1] = 0.0f; a[r][2] = 0.0f; a[r][3] = 0.0f; }
+#pragma unroll
+        for (int sb = 0; sb < NSB; ++sb) {
+            const int xo = sb * 256 + idx0;
+            const int so = sb * 4 + g_sub;
+            const int2 x0 = *reinterpret_cast<const int2*>(xq + (size_t) t0 * K + xo);
+            const int2 x1 = *reinterpret_cast<const int2*>(xq + (size_t) t1 * K + xo);
+            const int2 x2 = *reinterpret_cast<const int2*>(xq + (size_t) t2 * K + xo);
+            const int2 x3 = *reinterpret_cast<const int2*>(xq + (size_t) t3 * K + xo);
+            const float c0 = xs[(size_t) t0 * (K / 64) + so], c1 = xs[(size_t) t1 * (K / 64) + so];
+            const float c2 = xs[(size_t) t2 * (K / 64) + so], c3 = xs[(size_t) t3 * (K / 64) + so];
+            int u0 = 0, u1 = 0, u2 = 0, u3 = 0;
+            if constexpr (!SGN) {
+                u0 = __dp4a(0x01010101, x0.x, __dp4a(0x01010101, x0.y, 0)) * HALF2;
+                u1 = __dp4a(0x01010101, x1.x, __dp4a(0x01010101, x1.y, 0)) * HALF2;
+                u2 = __dp4a(0x01010101, x2.x, __dp4a(0x01010101, x2.y, 0)) * HALF2;
+                u3 = __dp4a(0x01010101, x3.x, __dp4a(0x01010101, x3.y, 0)) * HALF2;
+            }
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const int row = min(row0 + r, rows - 1);
+                const uint8_t* blk = wbase + ((size_t) row * NSB + sb) * SBB;
+                const float D = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(blk)));
+                const float eff = D * ((float) blk[2 + g_sub] * INV);
+                uint32_t w0, w1;
+                unpack8_fast<C>(blk, lane, s_tab, w0, w1);
+                const int d0 = __dp4a((int) w0, x0.x, __dp4a((int) w1, x0.y, 0));
+                a[r][0] = fmaf(eff * c0, SGN ? (float) d0 : (float) (2 * d0 - u0), a[r][0]);
+                if (cnt > 1) { const int d1 = __dp4a((int) w0, x1.x, __dp4a((int) w1, x1.y, 0)); a[r][1] = fmaf(eff * c1, SGN ? (float) d1 : (float) (2 * d1 - u1), a[r][1]); }
+                if (cnt > 2) { const int d2 = __dp4a((int) w0, x2.x, __dp4a((int) w1, x2.y, 0)); a[r][2] = fmaf(eff * c2, SGN ? (float) d2 : (float) (2 * d2 - u2), a[r][2]); }
+                if (cnt > 3) { const int d3 = __dp4a((int) w0, x3.x, __dp4a((int) w1, x3.y, 0)); a[r][3] = fmaf(eff * c3, SGN ? (float) d3 : (float) (2 * d3 - u3), a[r][3]); }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const int row = row0 + r;
+            const float v0 = warp_sum(a[r][0]);
+            const float v1 = (cnt > 1) ? warp_sum(a[r][1]) : 0.0f;
+            const float v2 = (cnt > 2) ? warp_sum(a[r][2]) : 0.0f;
+            const float v3 = (cnt > 3) ? warp_sum(a[r][3]) : 0.0f;
+            if (lane == 0 && row < rows) {
+                if constexpr (DN) {
+                    out[(size_t) (ent_dst ? ent_dst[e0] : e0) * rows + row] = v0;
+                    if (cnt > 1) out[(size_t) (ent_dst ? ent_dst[e0 + 1] : e0 + 1) * rows + row] = v1;
+                    if (cnt > 2) out[(size_t) (ent_dst ? ent_dst[e0 + 2] : e0 + 2) * rows + row] = v2;
+                    if (cnt > 3) out[(size_t) (ent_dst ? ent_dst[e0 + 3] : e0 + 3) * rows + row] = v3;
+                } else {
+                    out[(size_t) e0 * rows + row] = v0;
+                    if (cnt > 1) out[(size_t) (e0 + 1) * rows + row] = v1;
+                    if (cnt > 2) out[(size_t) (e0 + 2) * rows + row] = v2;
+                    if (cnt > 3) out[(size_t) (e0 + 3) * rows + row] = v3;
+                }
+            }
+        }
+    }
+}
+
+// ---- v6: v5 plus (1) each warp stages its rows of the group into shared memory with 16-byte streaming loads (every
+// load in flight at once, in place of a chain of 2- and 1-byte loads per superblock), (2) both codebooks resident
+// (no reload + 2 barriers whenever the code switches between trit and E8P groups)
+constexpr int kStageMaxSbb = 134;
+template <bool DN, int C, int NSB, int RPW>
+__device__ __forceinline__ void gemv6_rows(const uint8_t* __restrict__ sw, int nr, int row0, int rows,
+                                           const int32_t* __restrict__ ent_dst, const int32_t* __restrict__ ent_tok,
+                                           const int8_t* __restrict__ xq, const float* __restrict__ xs, float* __restrict__ out,
+                                           int s0, int s1, const uint32_t* s_tab, int lane) {
+    constexpr int SBB = sb_bytes(C);
+    constexpr int K = NSB * 256;
+    constexpr bool SGN = code_signed(C);
+    constexpr int HALF2 = (int) (2.0f * sk_half(C));
+    constexpr float INV = SGN ? (1.0f / 255.0f) : (0.5f / 255.0f);   // the sub-scale byte / 255 (x 0.5 for the 2u - c codes)
+    const int g_sub = lane >> 3;
+    const int idx0 = lane * 8;
+    for (int e0 = s0; e0 < s1; e0 += 4) {
+        const int cnt = min(4, s1 - e0);
+        const int t0 = DN ? (e0 + 0) : ent_tok[e0 + 0];
+        const int t1 = (cnt > 1) ? (DN ? (e0 + 1) : ent_tok[e0 + 1]) : t0;
+        const int t2 = (cnt > 2) ? (DN ? (e0 + 2) : ent_tok[e0 + 2]) : t0;
+        const int t3 = (cnt > 3) ? (DN ? (e0 + 3) : ent_tok[e0 + 3]) : t0;
+        float a[RPW][4];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) { a[r][0] = 0.0f; a[r][1] = 0.0f; a[r][2] = 0.0f; a[r][3] = 0.0f; }
+#pragma unroll
+        for (int sb = 0; sb < NSB; ++sb) {
+            const int xo = sb * 256 + idx0;
+            const int so = sb * 4 + g_sub;
+            const int2 x0 = *reinterpret_cast<const int2*>(xq + (size_t) t0 * K + xo);
+            const int2 x1 = *reinterpret_cast<const int2*>(xq + (size_t) t1 * K + xo);
+            const int2 x2 = *reinterpret_cast<const int2*>(xq + (size_t) t2 * K + xo);
+            const int2 x3 = *reinterpret_cast<const int2*>(xq + (size_t) t3 * K + xo);
+            const float c0 = xs[(size_t) t0 * (K / 64) + so], c1 = xs[(size_t) t1 * (K / 64) + so];
+            const float c2 = xs[(size_t) t2 * (K / 64) + so], c3 = xs[(size_t) t3 * (K / 64) + so];
+            int u0 = 0, u1 = 0, u2 = 0, u3 = 0;
+            if constexpr (!SGN) {
+                u0 = __dp4a(0x01010101, x0.x, __dp4a(0x01010101, x0.y, 0)) * HALF2;
+                u1 = __dp4a(0x01010101, x1.x, __dp4a(0x01010101, x1.y, 0)) * HALF2;
+                u2 = __dp4a(0x01010101, x2.x, __dp4a(0x01010101, x2.y, 0)) * HALF2;
+                u3 = __dp4a(0x01010101, x3.x, __dp4a(0x01010101, x3.y, 0)) * HALF2;
+            }
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const uint8_t* blk = sw + (min(r, nr - 1) * NSB + sb) * SBB;   // the warp's rows, staged
+                const float D = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(blk)));
+                const float eff = D * ((float) blk[2 + g_sub] * INV);
+                uint32_t w0, w1;
+                unpack8_fast<C>(blk, lane, s_tab, w0, w1);
+                const int d0 = __dp4a((int) w0, x0.x, __dp4a((int) w1, x0.y, 0));
+                a[r][0] = fmaf(eff * c0, (SGN ? (float) d0 : (float) (2 * d0 - u0)), a[r][0]);
+                if (cnt > 1) { const int d1 = __dp4a((int) w0, x1.x, __dp4a((int) w1, x1.y, 0)); a[r][1] = fmaf(eff * c1, (SGN ? (float) d1 : (float) (2 * d1 - u1)), a[r][1]); }
+                if (cnt > 2) { const int d2 = __dp4a((int) w0, x2.x, __dp4a((int) w1, x2.y, 0)); a[r][2] = fmaf(eff * c2, (SGN ? (float) d2 : (float) (2 * d2 - u2)), a[r][2]); }
+                if (cnt > 3) { const int d3 = __dp4a((int) w0, x3.x, __dp4a((int) w1, x3.y, 0)); a[r][3] = fmaf(eff * c3, (SGN ? (float) d3 : (float) (2 * d3 - u3)), a[r][3]); }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const int row = row0 + r;
+            const float v0 = warp_sum(a[r][0]);
+            const float v1 = (cnt > 1) ? warp_sum(a[r][1]) : 0.0f;
+            const float v2 = (cnt > 2) ? warp_sum(a[r][2]) : 0.0f;
+            const float v3 = (cnt > 3) ? warp_sum(a[r][3]) : 0.0f;
+            if (lane == 0 && row < rows) {
+                if constexpr (DN) {
+                    out[(size_t) (ent_dst ? ent_dst[e0] : e0) * rows + row] = v0;
+                    if (cnt > 1) out[(size_t) (ent_dst ? ent_dst[e0 + 1] : e0 + 1) * rows + row] = v1;
+                    if (cnt > 2) out[(size_t) (ent_dst ? ent_dst[e0 + 2] : e0 + 2) * rows + row] = v2;
+                    if (cnt > 3) out[(size_t) (ent_dst ? ent_dst[e0 + 3] : e0 + 3) * rows + row] = v3;
+                } else {
+                    out[(size_t) e0 * rows + row] = v0;
+                    if (cnt > 1) out[(size_t) (e0 + 1) * rows + row] = v1;
+                    if (cnt > 2) out[(size_t) (e0 + 2) * rows + row] = v2;
+                    if (cnt > 3) out[(size_t) (e0 + 3) * rows + row] = v3;
+                }
+            }
+        }
+    }
+}
+
+
+template <bool DN, int NSB, int RPW, int WARPS, int MINB = 1>
+__global__ void __launch_bounds__(WARPS * 32, MINB)
+k_q4s_gemv6(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+            const int32_t* __restrict__ n_groups_dev, int cap_groups,
+            const int32_t* __restrict__ ent_dst, const int32_t* __restrict__ ent_tok,
+            const int8_t* __restrict__ xq, const float* __restrict__ xs, float* __restrict__ out, int rows,
+            const uint32_t* __restrict__ e8p, const uint32_t* __restrict__ trit) {
+    constexpr int SPAN16 = (RPW * NSB * kStageMaxSbb + 15) / 16 + 1;
+    __shared__ __align__(16) uint32_t s_t7[512];
+    __shared__ __align__(16) uint32_t s_t1[512];
+    __shared__ __align__(16) uint4 s_w[WARPS][SPAN16];
+    if (n_groups_dev != nullptr && (int) blockIdx.y >= min(n_groups_dev[0], cap_groups)) return;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int i = tid; i < 512; i += WARPS * 32) { s_t7[i] = e8p[i]; s_t1[i] = trit[i]; }
+    __syncthreads();
+    const int row0 = ((int) blockIdx.x * WARPS + warp) * RPW;
+    if (row0 >= rows) return;
+    const int nr = min(RPW, rows - row0);
+    const int ng = n_groups_dev ? min(n_groups_dev[0], cap_groups) : cap_groups;
+    for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
+        const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+        if (!blob) continue;
+        const int s0 = grp_start[g];
+        const int s1 = grp_start[g + 1];
+        if (s1 <= s0) continue;
+        const Q4sBlobHeader* hdr = reinterpret_cast<const Q4sBlobHeader*>(blob);
+        const int code = DN ? (int) hdr->dn_code : (int) hdr->gu_code;
+        const uint8_t* wbase = blob + kQ4sHeaderBytes + (DN ? hdr->dn_off : hdr->gu_off);
+        const int sbb = sb_bytes(code);
+        if (sbb == 0) continue;
+        const uint32_t* tab = code == 1 ? s_t1 : s_t7;
+        if (sbb > kStageMaxSbb) {
+            switch (code) {
+            case 5: gemv5_rows<DN, 5, NSB, RPW>(wbase, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, tab, lane); break;
+            case 6: gemv5_rows<DN, 6, NSB, RPW>(wbase, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, tab, lane); break;
+            case 8: gemv5_rows<DN, 8, NSB, RPW>(wbase, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, tab, lane); break;
+            default: break;
+            }
+            continue;
+        }
+        const uint8_t* g0 = wbase + (size_t) row0 * NSB * sbb;
+        const uintptr_t a0 = (uintptr_t) g0 & ~(uintptr_t) 15;
+        const int n16 = (int) ((((uintptr_t) g0 + (uintptr_t) (nr * NSB * sbb) + 15) & ~(uintptr_t) 15) - a0) / 16;
+        __syncwarp();
+        for (int i = lane; i < n16; i += 32) s_w[warp][i] = __ldcs(reinterpret_cast<const uint4*>(a0) + i);
+        __syncwarp();
+        const uint8_t* sw = reinterpret_cast<const uint8_t*>(s_w[warp]) + ((uintptr_t) g0 - a0);
+        switch (code) {
+        case 1: gemv6_rows<DN, 1, NSB, RPW>(sw, nr, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, tab, lane); break;
+        case 2: gemv6_rows<DN, 2, NSB, RPW>(sw, nr, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, tab, lane); break;
+        case 3: gemv6_rows<DN, 3, NSB, RPW>(sw, nr, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, tab, lane); break;
+        case 4: gemv6_rows<DN, 4, NSB, RPW>(sw, nr, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, tab, lane); break;
+        case 7: gemv6_rows<DN, 7, NSB, RPW>(sw, nr, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, tab, lane); break;
+        default: break;
+        }
+    }
+}
+
+
+constexpr int kQ8GuRpw = 2, kQ8DnRpw = 4, kQ8Warps = 4;
+// v6 shapes: gu 4 rows x 4 warps (4 blocks/SM), dn 4 rows x 8 warps (3 blocks/SM): bench_q4s.cu "v6 4x4 m4 dn4x8 m3"
+constexpr int kV6GuRpw = 4, kV6GuWarps = 4, kV6GuMinB = 4, kV6DnRpw = 4, kV6DnWarps = 8, kV6DnMinB = 3;
+bool q4s_v6_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_Q4S_V6"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}   // bench_q4s.cu: "v3 gu 2x4 dn 4x4"
 
 }  // namespace
 
@@ -2171,7 +2430,11 @@ bool q4s_expert_grouped_q8(const unsigned long long* grp_ptr, const int32_t* grp
     float* gu = static_cast<float*>(scratch);
     int8_t* aq = reinterpret_cast<int8_t*>(static_cast<uint8_t*>(scratch) + gu_bytes);
     float* as = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + gu_bytes + aq_bytes);
-    {
+    if (q4s_v6_on()) {
+        constexpr int rpb = kV6GuRpw * kV6GuWarps;
+        k_q4s_gemv6<false, 8, kV6GuRpw, kV6GuWarps, kV6GuMinB><<<dim3((2 * n_ff + rpb - 1) / rpb, gy), kV6GuWarps * 32, 0, s>>>(
+            grp_ptr, grp_start, n_groups_dev, cap_g, ent_dst, ent_tok, xq, xs, gu, 2 * n_ff, e8p, trit);
+    } else {
         constexpr int rpb = kQ8GuRpw * kQ8Warps;
         k_q4s_grouped_q8<false, 8, kQ8GuRpw, kQ8Warps><<<dim3((2 * n_ff + rpb - 1) / rpb, gy), kQ8Warps * 32, 0, s>>>(
             grp_ptr, grp_start, n_groups_dev, cap_g, ent_dst, ent_tok, xq, xs, gu, 2 * n_ff, e8p, trit);
@@ -2180,7 +2443,11 @@ bool q4s_expert_grouped_q8(const unsigned long long* grp_ptr, const int32_t* grp
         const int nwarps = std::min(8, std::max(1, n_ff / 128));
         k_q4s_grouped_act_q8<<<gy, nwarps * 32, 0, s>>>(grp_ptr, grp_start, n_groups_dev, cap_g, gu, aq, as, n_ff);
     }
-    {
+    if (q4s_v6_on()) {
+        constexpr int rpb = kV6DnRpw * kV6DnWarps;
+        k_q4s_gemv6<true, 2, kV6DnRpw, kV6DnWarps, kV6DnMinB><<<dim3((n_embd + rpb - 1) / rpb, gy), kV6DnWarps * 32, 0, s>>>(
+            grp_ptr, grp_start, n_groups_dev, cap_g, ent_dst, ent_tok, aq, as, out_f32, n_embd, e8p, trit);
+    } else {
         constexpr int rpb = kQ8DnRpw * kQ8Warps;
         k_q4s_grouped_q8<true, 2, kQ8DnRpw, kQ8Warps><<<dim3((n_embd + rpb - 1) / rpb, gy), kQ8Warps * 32, 0, s>>>(
             grp_ptr, grp_start, n_groups_dev, cap_g, ent_dst, ent_tok, aq, as, out_f32, n_embd, e8p, trit);
