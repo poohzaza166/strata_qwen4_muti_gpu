@@ -100,6 +100,20 @@ struct VerifyHits {
     int64_t blob = 0;
 };
 
+/// qwen4-tp: two-card expert parallelism (the SYCL build's --expert-parallel-device, ported to CUDA cards without
+/// peer-to-peer access: every exchange goes through pinned, mapped host memory, ep_kernels.hpp).  Card `device` holds
+/// every expert card 0 does not, plus a "hand-off" set of experts card 0 also holds; in a decode window it computes
+/// the rows of both, at the same time as card 0 computes the rest.
+struct VerifyEp {
+    int device = -1;
+    const int32_t* res1 = nullptr;                    ///< card 1's [n_layers * n_expert] slot or -1 (device table on card 1)
+    const int32_t* h_res1 = nullptr;                  ///< the same on the host
+    const uint8_t* cache_base1 = nullptr;             ///< card 1's slot 0
+    const unsigned long long* slot_off1 = nullptr;    ///< card 1's per-slot byte offsets (device table on card 1), or null
+    int64_t blob1 = 0;
+    const uint8_t* h_hand = nullptr;                  ///< host [n_layers * n_expert]: 1 = card 1 computes it in decode
+};
+
 class Verifier {
 public:
     Verifier() = default;
@@ -112,6 +126,8 @@ public:
     int32_t* h_ids() const { return h_ids_; }
     float* h_ymiss() const { return h_ymiss_; }
     void set_peer(PeerExperts* peer, int parity = 0);
+    void set_ep(const VerifyEp& c) { ep_cfg_ = c; }   // before init
+    bool ep_active() const { return ep_ready_; }
     bool peer_autonomous() const { return peer_autonomous_; }
 
     /// The watchdog's view of the window in flight (issue #31): the layer, the GPU's sequence, the flags.
@@ -914,6 +930,31 @@ private:
     PeerExperts* peer_ = nullptr;
     int parity_ = 0;
     bool peer_autonomous_ = false;
+    // qwen4-tp: two-card expert parallelism (VerifyEp)
+    VerifyEp ep_cfg_;
+    bool ep_ready_ = false;
+    bool ep_on() const { return ep_ready_; }
+    bool ep_init(std::string& err);
+    bool record_peer_graph(int T, std::string& err);
+    bool ep_launch(int T, int sel, bool use_ar, std::string& err);
+    bool ep_check(std::string& err);
+    uint8_t* ep_inbox_ = nullptr;     // mapped: per ring, ids | w | xq | xs
+    float* ep_ret_ = nullptr;         // mapped: per ring, n_tok x n_embd
+    uint32_t* ep_flags_ = nullptr;    // mapped: per ring, flag_in at +0, flag_ret at +16 (words)
+    uint32_t* ep_err_ = nullptr;      // mapped
+    size_t ep_inbox_b_ = 0, ep_ent_b_ = 0, ep_xq_b_ = 0;
+    int ep_rings_ = 0;
+    uint32_t ep_spin_ = 200000000u;
+    uint32_t* ep_ctr0_ = nullptr;     // card 0
+    int32_t* ep_ids0_ = nullptr;      // card 0: per ring, its own entries' ids (-1: card 1's)
+    uint8_t* ep_hand0_ = nullptr;     // card 0: [n_layers * n_expert] hand-off table
+    cudaStream_t ep_s_ = nullptr;     // card 1
+    uint32_t *ep_ctr1_ = nullptr, *ep_done1_ = nullptr;
+    int32_t *ep_ids1_ = nullptr, *ep_plan1_ = nullptr;
+    float *ep_w1_ = nullptr, *ep_xs1_ = nullptr, *ep_rows1_ = nullptr;
+    int8_t* ep_xq1_ = nullptr;
+    void* ep_scr1_ = nullptr;
+    cudaGraphExec_t ep_exec_[2][strata::kernels::kVerifyLongT + 1] = {};
 
     // device
     void* arena_ = nullptr;

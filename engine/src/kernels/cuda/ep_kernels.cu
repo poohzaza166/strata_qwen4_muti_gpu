@@ -5,11 +5,12 @@
 // volatile loads (bounded: a stuck peer raises an error word instead of hanging the card).
 //
 // Per MoE layer (decode/verify window):
-//   card 0: ep_push   - routing ids + weights + the int8 expert input (q4s_q8_rows) -> inbox, flag_in = epoch
-//   card 1: ep_wait(flag_in), ep_pull (inbox -> VRAM), resident plan of ITS experts, q4s_expert_grouped_q8,
-//           ep_reduce_send: y[t] = sum over its entries of w * row  -> ret (mapped), flag_ret = epoch
-//   card 0: its own experts; ep_zero_foreign (weight 0 + zero row for card 1's entries) before the combine;
-//           after the combine: ep_wait(flag_ret), ep_add_rows (bo += y)
+//   card 0: ep_push   - splits the routing ids (its own -> ids0, the rest -> the inbox, -1 for the other card's),
+//                       weights + the int8 expert input (q4s_q8_rows) -> inbox, flag_in = epoch
+//           ep_plan(ids0) + its grouped experts; ep_zero_foreign (weight 0 + zero row for card 1's entries);
+//           the combine; ep_wait(flag_ret), ep_add_rows (bo += y)
+//   card 1: ep_wait(flag_in), ep_pull (inbox -> VRAM), ep_plan(its ids), q4s_expert_grouped_q8,
+//           ep_reduce_send: y[t] = sum over its entries of w * row -> ret (mapped), flag_ret = epoch
 #include "strata/kernels/ep_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -22,19 +23,85 @@ __device__ __forceinline__ uint32_t ld_volatile(const uint32_t* p) { return *rei
 
 __global__ void k_ep_bump(uint32_t* ctr) { *ctr += 1u; }
 
-// one block: copy `n16` 16-byte units (src -> mapped dst), then the epoch into the flag
-__global__ void __launch_bounds__(256) k_ep_push(const uint4* __restrict__ a, int na16, const uint4* __restrict__ b, int nb16,
-                                                 const uint4* __restrict__ c, int nc16, const uint4* __restrict__ d, int nd16,
-                                                 uint4* inbox_a, uint4* inbox_b, uint4* inbox_c, uint4* inbox_d,
-                                                 uint32_t* flag, const uint32_t* ctr) {
+// one block: split the routing ids (card 0 computes an entry when it holds the expert and the expert is not handed to
+// card 1 for decode), then copy weights, int8 input and scales (16-byte units) to the mapped inbox, then the epoch
+__global__ void __launch_bounds__(256) k_ep_push(const int32_t* __restrict__ ids, int n_ent, const int32_t* __restrict__ res0,
+                                                 const uint8_t* __restrict__ hand, int32_t* __restrict__ ids0,
+                                                 const uint4* __restrict__ b, int nb16, const uint4* __restrict__ c, int nc16,
+                                                 const uint4* __restrict__ d, int nd16, int32_t* inbox_ids,
+                                                 uint4* inbox_b, uint4* inbox_c, uint4* inbox_d, uint32_t* flag, const uint32_t* ctr) {
     const int t = static_cast<int>(threadIdx.x);
-    for (int i = t; i < na16; i += 256) inbox_a[i] = a[i];
+    for (int i = t; i < n_ent; i += 256) {
+        const int32_t id = ids[i];
+        const bool mine = id >= 0 && res0[id] >= 0 && !(hand != nullptr && hand[id] != 0);
+        ids0[i] = mine ? id : -1;
+        inbox_ids[i] = mine ? -1 : id;
+    }
     for (int i = t; i < nb16; i += 256) inbox_b[i] = b[i];
     for (int i = t; i < nc16; i += 256) inbox_c[i] = c[i];
     for (int i = t; i < nd16; i += 256) inbox_d[i] = d[i];
     __threadfence_system();
     __syncthreads();
     if (t == 0) *reinterpret_cast<volatile uint32_t*>(flag) = *ctr;
+}
+
+// A resident plan in the verify window's layout (counts at pl[0..3], start at pl + 4, then dst, tok, and the blob
+// pointers at ptr_off) for the entries whose id is >= 0; ids < 0 belong to the other card.  n <= 64 entries.
+__global__ void __launch_bounds__(64) k_ep_plan(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+                                               const uint8_t* cache_base, const unsigned long long* __restrict__ slot_off,
+                                               long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* err) {
+    __shared__ int s_id[64], s_lead[64], s_g[64], s_cnt[64], s_start[65], s_ng;
+    const int t = static_cast<int>(threadIdx.x);
+    int id = t < n ? ids[t] : -1;
+    const int slot = id >= 0 ? res[id] : -1;
+    if (id >= 0 && slot < 0) {   // an expert on neither card: nobody computes it
+        if (err != nullptr) *reinterpret_cast<volatile uint32_t*>(err) = 0xE0000000u | static_cast<uint32_t>(id);
+        id = -1;
+    }
+    s_id[t] = id;
+    __syncthreads();
+    int lead = -1;
+    if (id >= 0) {
+        lead = t;
+        for (int j = 0; j < t; ++j) if (s_id[j] == id) { lead = j; break; }
+    }
+    s_lead[t] = lead;
+    __syncthreads();
+    if (id >= 0 && lead == t) {
+        int g = 0, c = 0;
+        for (int j = 0; j < t; ++j) if (s_id[j] >= 0 && s_lead[j] == j) ++g;
+        for (int j = t; j < n; ++j) if (s_id[j] == id) ++c;
+        s_g[t] = g;
+        s_cnt[g] = c;
+    }
+    __syncthreads();
+    if (t == 0) {
+        int ng = 0, tot = 0;
+        for (int j = 0; j < n; ++j) if (s_id[j] >= 0 && s_lead[j] == j) { s_start[ng] = tot; tot += s_cnt[ng]; ++ng; }
+        s_start[ng] = tot;
+        s_ng = ng;
+        pl[0] = ng; pl[1] = tot; pl[2] = 0; pl[3] = 0;
+    }
+    __syncthreads();
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = reinterpret_cast<unsigned long long*>(pl + ptr_off);
+    if (id >= 0) {
+        const int g = s_g[lead];
+        int rank = 0;
+        for (int j = 0; j < t; ++j) if (s_id[j] == id) ++rank;
+        const int pos = s_start[g] + rank;
+        dst[pos] = t;
+        tok[pos] = t / k;
+        if (lead == t) {
+            start[g] = s_start[g];
+            ptr[g] = reinterpret_cast<unsigned long long>(cache_base) +
+                     (slot_off != nullptr ? slot_off[slot] : static_cast<unsigned long long>(slot) * static_cast<unsigned long long>(blob));
+        }
+    }
+    if (t == 0) start[s_ng] = s_start[s_ng];
 }
 
 __global__ void k_ep_wait(const uint32_t* flag, const uint32_t* ctr, uint32_t spin_max, uint32_t* err, uint32_t code) {
@@ -59,8 +126,7 @@ __global__ void __launch_bounds__(256) k_ep_pull(uint4* __restrict__ dst, const 
 // y[t] = sum over k of (res[ids[t*K+k]] >= 0 ? w * rows[t*K+k] : 0) -> mapped `ret`; the last block publishes the epoch.
 // grid: (n_embd / 1024, n_tok) blocks of 256 threads, one float4 each
 __global__ void __launch_bounds__(256) k_ep_reduce_send(const float* __restrict__ rows, const int32_t* __restrict__ ids,
-                                                        const float* __restrict__ w, const int32_t* __restrict__ res,
-                                                        int K, int n_embd, float* ret, uint32_t* done, uint32_t* flag,
+                                                        const float* __restrict__ w, int K, int n_embd, float* ret, uint32_t* done, uint32_t* flag,
                                                         const uint32_t* ctr) {
     const int t = static_cast<int>(blockIdx.y);
     const int c = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) * 4;
@@ -69,7 +135,7 @@ __global__ void __launch_bounds__(256) k_ep_reduce_send(const float* __restrict_
         for (int k = 0; k < K; ++k) {
             const int e = t * K + k;
             const int32_t id = ids[e];
-            if (id >= 0 && res[id] >= 0) {
+            if (id >= 0) {
                 const float wk = w[e];
                 const float4 r = *reinterpret_cast<const float4*>(rows + static_cast<size_t>(e) * n_embd + c);
                 acc.x = fmaf(wk, r.x, acc.x); acc.y = fmaf(wk, r.y, acc.y);
@@ -90,13 +156,11 @@ __global__ void __launch_bounds__(256) k_ep_reduce_send(const float* __restrict_
     }
 }
 
-// card 0, before its combine: the entries card 1 computes get weight 0 and a zero row (the row was never written)
-__global__ void __launch_bounds__(256) k_ep_zero_foreign(const int32_t* __restrict__ ids, const int32_t* __restrict__ res0,
-                                                         float* w, float* parts, int n_ent, int n_embd) {
+// card 0, before its combine: the entries card 1 computes (ids0 < 0) get weight 0 and a zero row (never written)
+__global__ void __launch_bounds__(256) k_ep_zero_foreign(const int32_t* __restrict__ ids0, float* w, float* parts, int n_ent,
+                                                         int n_embd) {
     const int e = static_cast<int>(blockIdx.x);
-    if (e >= n_ent) return;
-    const int32_t id = ids[e];
-    if (id >= 0 && res0[id] >= 0) return;   // card 0's own entry
+    if (e >= n_ent || ids0[e] >= 0) return;
     if (threadIdx.x == 0) w[e] = 0.0f;
     float4* row = reinterpret_cast<float4*>(parts + static_cast<size_t>(e) * n_embd);
     for (int i = static_cast<int>(threadIdx.x); i < n_embd / 4; i += 256) row[i] = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -119,15 +183,16 @@ inline int n16(size_t bytes) { return static_cast<int>((bytes + 15) / 16); }
 
 void ep_bump(uint32_t* ctr, void* stream) { k_ep_bump<<<1, 1, 0, S(stream)>>>(ctr); }
 
-void ep_push(const EpInbox& src, const EpInbox& inbox, int n_tok, int K, int n_embd, uint32_t* flag, const uint32_t* ctr,
-             void* stream) {
+void ep_push(const EpInbox& src, const int32_t* res0_layer, const uint8_t* hand_layer, int32_t* ids0, const EpInbox& inbox,
+             int n_tok, int K, int n_embd, uint32_t* flag, const uint32_t* ctr, void* stream) {
     const size_t ent = static_cast<size_t>(n_tok) * K;
     k_ep_push<<<1, 256, 0, S(stream)>>>(
-        reinterpret_cast<const uint4*>(src.ids), n16(ent * 4), reinterpret_cast<const uint4*>(src.w), n16(ent * 4),
+        src.ids, static_cast<int>(ent), res0_layer, hand_layer, ids0,
+        reinterpret_cast<const uint4*>(src.w), n16(ent * 4),
         reinterpret_cast<const uint4*>(src.xq), n16(static_cast<size_t>(n_tok) * n_embd),
         reinterpret_cast<const uint4*>(src.xs), n16(static_cast<size_t>(n_tok) * (n_embd / 64) * 4),
-        reinterpret_cast<uint4*>(inbox.ids), reinterpret_cast<uint4*>(inbox.w), reinterpret_cast<uint4*>(inbox.xq),
-        reinterpret_cast<uint4*>(inbox.xs), flag, ctr);
+        inbox.ids, reinterpret_cast<uint4*>(inbox.w), reinterpret_cast<uint4*>(inbox.xq), reinterpret_cast<uint4*>(inbox.xs),
+        flag, ctr);
 }
 
 void ep_wait(const uint32_t* flag, const uint32_t* ctr, uint32_t spin_max, uint32_t* err, uint32_t code, void* stream) {
@@ -144,14 +209,19 @@ void ep_pull(const EpInbox& inbox, const EpInbox& dst, int n_tok, int K, int n_e
                                         n16(static_cast<size_t>(n_tok) * (n_embd / 64) * 4));
 }
 
-void ep_reduce_send(const float* rows, const int32_t* ids, const float* w, const int32_t* res, int n_tok, int K, int n_embd,
+void ep_reduce_send(const float* rows, const int32_t* ids, const float* w, int n_tok, int K, int n_embd,
                     float* ret, uint32_t* done, uint32_t* flag, const uint32_t* ctr, void* stream) {
     k_ep_reduce_send<<<dim3(static_cast<unsigned>((n_embd + 1023) / 1024), static_cast<unsigned>(n_tok)), 256, 0, S(stream)>>>(
-        rows, ids, w, res, K, n_embd, ret, done, flag, ctr);
+        rows, ids, w, K, n_embd, ret, done, flag, ctr);
 }
 
-void ep_zero_foreign(const int32_t* ids, const int32_t* res0, float* w, float* parts, int n_ent, int n_embd, void* stream) {
-    k_ep_zero_foreign<<<n_ent, 256, 0, S(stream)>>>(ids, res0, w, parts, n_ent, n_embd);
+void ep_zero_foreign(const int32_t* ids0, float* w, float* parts, int n_ent, int n_embd, void* stream) {
+    k_ep_zero_foreign<<<n_ent, 256, 0, S(stream)>>>(ids0, w, parts, n_ent, n_embd);
+}
+
+void ep_plan(const int32_t* ids, int n_ent, int K, const int32_t* res_layer, const uint8_t* cache_base,
+             const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx, uint32_t* err, void* stream) {
+    k_ep_plan<<<1, 64, 0, S(stream)>>>(ids, n_ent, K, res_layer, cache_base, slot_off, blob, plan, capx, err);
 }
 
 void ep_add_rows(float* out, const float* y, int n_tok, int n_embd, void* stream) {

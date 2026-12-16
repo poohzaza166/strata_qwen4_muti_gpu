@@ -950,6 +950,8 @@ struct Options {
     /// there, `peer_slots` caps its size (0 = as many as fit), `peer_adapt_swaps` per adaptive round
     /// (-1 = adapt_swaps).
     int peer_device = -1;
+    /// qwen4-tp, --ep-device N: two-card expert parallelism over mapped host memory (VerifyEp); -1 = off
+    int ep_device = -1;
     int peer_reserve_mib = 600;
     int64_t peer_slots = 0;
     int peer_adapt_swaps = -1;
@@ -4451,6 +4453,7 @@ int main(int argc, char** argv) {
         else if (a == "--expert-cache-cpu-order") o.expert_cache_cpu_order = true;
         else if (a == "--expert-cache-per-layer") o.expert_cache_per_layer = true;
         else if (a == "--peer-device") o.peer_device = std::atoi(next("--peer-device"));
+        else if (a == "--ep-device") o.ep_device = std::atoi(next("--ep-device"));
         else if (a == "--peer-reserve-mib") o.peer_reserve_mib = std::atoi(next("--peer-reserve-mib"));
         else if (a == "--peer-slots") o.peer_slots = std::atoll(next("--peer-slots"));
         else if (a == "--peer-adapt-swaps") o.peer_adapt_swaps = std::atoi(next("--peer-adapt-swaps"));
@@ -11259,6 +11262,180 @@ int main(int argc, char** argv) {
                      (long long) (peer.resident() + xcache.slots()), (long long) (g.n_layers * g.n_expert));
     }
 
+
+    // ---- qwen4-tp, --ep-device N: two-card expert parallelism.  Card N holds (1) every expert this card does not and
+    // (2) a hand-off share of this card's experts, dealt along each layer's profile ranking (every 1/STRATA_EP_SHARE-th
+    // rank, hottest first) so it computes about that share of a decode window's routed rows at the same time as this
+    // card computes the rest; (3) as many of this card's coldest as still fit, so a long context's K/V can take their
+    // slots here without leaving an expert on neither card.  This card's cache is unchanged (the prompt path is too).
+    strata::core::ExpertCache* ep_cache = nullptr;
+    std::vector<int32_t> ep_h_res1;
+    std::vector<uint8_t> ep_hand;
+    strata::core::VerifyEp ep_cfg;
+    if (o.ep_device >= 1) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) != cudaSuccess || o.ep_device >= ndev) {
+            std::fprintf(stderr, "strata generate: --ep-device %d: no such CUDA device (%d visible)\n", o.ep_device, ndev);
+            return 1;
+        }
+        if (profile.empty() || srcp == nullptr || o.expert_cache <= 0 || !lay.sk) {
+            std::fprintf(stderr, "strata generate: --ep-device needs a .strata (Q4S) pack, --expert-profile and the expert cache\n");
+            return 1;
+        }
+        const int64_t L = g.n_layers, E = g.n_expert;
+        const char* vs = std::getenv("STRATA_EP_SHARE");
+        const double share = vs != nullptr ? std::max(0.0, std::min(0.9, std::atof(vs))) : 0.40;
+        const char* vr = std::getenv("STRATA_EP_RESERVE_MIB");
+        const uint64_t reserve = (uint64_t) (vr != nullptr ? std::max(64, std::atoi(vr)) : 1700) << 20;
+        std::vector<std::vector<int32_t>> ranked((size_t) L);
+        {
+            std::vector<uint8_t> seen((size_t) (L * E), 0);
+            for (const auto& pr : profile) {
+                const size_t i = (size_t) pr.first * (size_t) E + (size_t) pr.second;
+                if (pr.first < 0 || pr.first >= L || seen[i]) continue;
+                seen[i] = 1;
+                ranked[(size_t) pr.first].push_back(pr.second);
+            }
+            for (int64_t l = 0; l < L; ++l)
+                for (int64_t e = 0; e < E; ++e)
+                    if (!seen[(size_t) (l * E + e)]) ranked[(size_t) l].push_back((int32_t) e);
+        }
+        auto bytes_of = [&](int64_t l, int64_t e) { return (uint64_t) lay.blob_bytes(l, e); };
+        auto b256 = [&](int64_t l, int64_t e) { return (bytes_of(l, e) + 255) / 256 * 256; };
+        size_t free_b = 0, total_b = 0;
+        {
+            strata::core::OnDevice od(o.ep_device);
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); free_b = 0; }
+        }
+        const uint64_t budget = free_b > reserve ? (uint64_t) free_b - reserve : 0;
+        std::vector<std::pair<int32_t, int32_t>> pick;   // card 1's experts, in fill order
+        std::vector<uint8_t> on1((size_t) (L * E), 0);
+        ep_hand.assign((size_t) (L * E), 0);
+        uint64_t used = 0;
+        // (1) required: what this card does not hold
+        for (int64_t l = 0; l < L; ++l)
+            for (int32_t e : ranked[(size_t) l])
+                if (xcache.slot_of(l, e) < 0) {
+                    pick.emplace_back((int32_t) l, e);
+                    on1[(size_t) (l * E + e)] = 1;
+                    used += b256(l, e);
+                }
+        if (used > budget) {
+            std::fprintf(stderr, "strata generate: --ep-device %d: the %zu experts this card does not hold need %.2f GiB, %.2f GiB "
+                                 "are free there (%.2f GiB kept for other programs: STRATA_EP_RESERVE_MIB)\n",
+                         o.ep_device, pick.size(), used / 1073741824.0, free_b / 1073741824.0, reserve / 1073741824.0);
+            return 1;
+        }
+        // (2) the hand-off share, rank by rank across the layers (the hottest ranks of every layer first)
+        int64_t handed = 0;
+        int64_t max_rank = 0;
+        for (int64_t l = 0; l < L; ++l) max_rank = std::max<int64_t>(max_rank, (int64_t) ranked[(size_t) l].size());
+        bool full = false;
+        for (int64_t r = 0; r < max_rank && !full && share > 0.0; ++r) {
+            if ((int64_t) std::floor((r + 1) * share) == (int64_t) std::floor(r * share)) continue;   // this rank stays on card 0
+            for (int64_t l = 0; l < L; ++l) {
+                if (r >= (int64_t) ranked[(size_t) l].size()) continue;
+                const int32_t e = ranked[(size_t) l][(size_t) r];
+                const size_t i = (size_t) (l * E + e);
+                if (on1[i] || xcache.slot_of(l, e) < 0) continue;
+                if (used + b256(l, e) > budget) { full = true; break; }
+                pick.emplace_back((int32_t) l, e);
+                on1[i] = 1;
+                ep_hand[i] = 1;
+                used += b256(l, e);
+                ++handed;
+            }
+        }
+        // (3) backups: this card's coldest first
+        int64_t backups = 0;
+        for (int64_t r = max_rank - 1; r >= 0 && !full; --r)
+            for (int64_t l = 0; l < L; ++l) {
+                if (r >= (int64_t) ranked[(size_t) l].size()) continue;
+                const int32_t e = ranked[(size_t) l][(size_t) r];
+                const size_t i = (size_t) (l * E + e);
+                if (on1[i]) continue;
+                if (used + b256(l, e) > budget) { full = true; break; }
+                pick.emplace_back((int32_t) l, e);
+                on1[i] = 1;
+                used += b256(l, e);
+                ++backups;
+            }
+        const auto te0 = Clock::now();
+        {
+            strata::core::OnDevice od(o.ep_device);
+            std::vector<int64_t> sizes;
+            sizes.reserve(pick.size());
+            for (const auto& pr : pick) sizes.push_back((int64_t) bytes_of(pr.first, pr.second));
+            ep_cache = new strata::core::ExpertCache;   // never freed: the process ends with the engine
+            if (!ep_cache->open_sized(sizes, L, E, err)) {
+                std::fprintf(stderr, "strata generate: --ep-device %d expert cache: %s\n", o.ep_device, err.c_str());
+                return 1;
+            }
+            cudaStream_t fs = nullptr;
+            if (cudaStreamCreateWithFlags(&fs, cudaStreamNonBlocking) != cudaSuccess) {
+                std::fprintf(stderr, "strata generate: --ep-device %d: stream\n", o.ep_device);
+                return 1;
+            }
+            for (const auto& pr : pick) {
+                const int32_t slot = ep_cache->admit(pr.first, pr.second);
+                if (slot < 0) { std::fprintf(stderr, "strata generate: --ep-device: no slot for layer %d expert %d\n", pr.first, pr.second); return 1; }
+                strata::core::BlobPart bp[4];
+                const int np = srcp->blob_parts(pr.first, pr.second, bp);
+                bool okf = false;
+                if (np > 0) okf = ep_cache->fill_slot_parts(slot, bp, np, fs, err);
+                else {
+                    const uint8_t* b = srcp->blob(pr.first, pr.second);
+                    okf = b != nullptr && cudaMemcpyAsync(ep_cache->device_slot(slot), b, (size_t) bytes_of(pr.first, pr.second),
+                                                          cudaMemcpyHostToDevice, fs) == cudaSuccess &&
+                          cudaStreamSynchronize(fs) == cudaSuccess;
+                }
+                if (!okf) {
+                    std::fprintf(stderr, "strata generate: --ep-device: fill of layer %d expert %d failed: %s\n", pr.first, pr.second, err.c_str());
+                    return 1;
+                }
+            }
+            if (cudaStreamSynchronize(fs) != cudaSuccess) { std::fprintf(stderr, "strata generate: --ep-device: fill sync failed\n"); return 1; }
+            cudaStreamDestroy(fs);
+            if (!pick.empty()) {
+                const auto& p0 = pick[0];
+                if (!ep_cache->verify_slot(ep_cache->slot_of(p0.first, p0.second), srcp->blob(p0.first, p0.second), err,
+                                           (int64_t) bytes_of(p0.first, p0.second))) {
+                    std::fprintf(stderr, "strata generate: --ep-device %d expert cache: %s\n", o.ep_device, err.c_str());
+                    return 1;
+                }
+            }
+            ep_h_res1.assign((size_t) (L * E), -1);
+            for (int64_t l = 0; l < L; ++l)
+                for (int64_t e = 0; e < E; ++e) ep_h_res1[(size_t) (l * E + e)] = ep_cache->slot_of(l, e);
+            int32_t* d_res1 = nullptr;
+            unsigned long long* d_off1 = nullptr;
+            bool okt = cudaMalloc((void**) &d_res1, ep_h_res1.size() * 4) == cudaSuccess &&
+                       cudaMemcpy(d_res1, ep_h_res1.data(), ep_h_res1.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+            if (okt && ep_cache->slot_offsets() != nullptr) {
+                const size_t ns = (size_t) ep_cache->full_slots() + 1;
+                okt = cudaMalloc((void**) &d_off1, ns * 8) == cudaSuccess &&
+                      cudaMemcpy(d_off1, ep_cache->slot_offsets(), ns * 8, cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+            if (!okt) { (void) cudaGetLastError(); std::fprintf(stderr, "strata generate: --ep-device: tables\n"); return 1; }
+            ep_cfg.device = o.ep_device;
+            ep_cfg.res1 = d_res1;
+            ep_cfg.h_res1 = ep_h_res1.data();
+            ep_cfg.cache_base1 = ep_cache->device_slot(0);
+            ep_cfg.slot_off1 = d_off1;
+            ep_cfg.blob1 = (int64_t) lay.max_blob;
+            ep_cfg.h_hand = ep_hand.data();
+        }
+        int64_t uncovered = 0;
+        for (int64_t l = 0; l < L; ++l)
+            for (int64_t e = 0; e < E; ++e)
+                if (xcache.slot_of(l, e) < 0 && ep_h_res1[(size_t) (l * E + e)] < 0) ++uncovered;
+        std::fprintf(stderr, "strata generate: expert parallel: card %d holds %zu experts (%.2f GiB, filled in %.1f s): %zu this card "
+                             "lacks, %lld handed off for decode (share %.2f), %lld backups; %lld on neither card\n",
+                     o.ep_device, pick.size(), used / 1073741824.0, std::chrono::duration<double>(Clock::now() - te0).count(),
+                     pick.size() - (size_t) handed - (size_t) backups, (long long) handed, share, (long long) backups,
+                     (long long) uncovered);
+    }
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
     Drive drive;
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
@@ -14696,6 +14873,7 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        if (ep_cfg.device >= 0) ver.set_ep(ep_cfg);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -26828,6 +27006,7 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        if (ep_cfg.device >= 0) ver.set_ep(ep_cfg);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;

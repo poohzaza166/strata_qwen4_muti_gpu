@@ -15,13 +15,18 @@ struct EpInbox {
 };
 
 void ep_bump(uint32_t* ctr, void* stream);
-void ep_push(const EpInbox& src, const EpInbox& inbox, int n_tok, int K, int n_embd, uint32_t* flag, const uint32_t* ctr,
-             void* stream);
+/// card 0: ids -> ids0 (its own entries, -1 elsewhere) and the inbox's ids (card 1's, -1 elsewhere); then the rest.
+/// An entry is card 0's when res0_layer[id] >= 0 and hand_layer[id] == 0 (hand_layer may be null).
+void ep_push(const EpInbox& src, const int32_t* res0_layer, const uint8_t* hand_layer, int32_t* ids0, const EpInbox& inbox,
+             int n_tok, int K, int n_embd, uint32_t* flag, const uint32_t* ctr, void* stream);
+/// a plan in the verify window's layout for the entries with id >= 0 (n_ent <= 64)
+void ep_plan(const int32_t* ids, int n_ent, int K, const int32_t* res_layer, const uint8_t* cache_base,
+             const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx, uint32_t* err, void* stream);
 void ep_wait(const uint32_t* flag, const uint32_t* ctr, uint32_t spin_max, uint32_t* err, uint32_t code, void* stream);
 void ep_pull(const EpInbox& inbox, const EpInbox& dst, int n_tok, int K, int n_embd, void* stream);
-void ep_reduce_send(const float* rows, const int32_t* ids, const float* w, const int32_t* res, int n_tok, int K, int n_embd,
+void ep_reduce_send(const float* rows, const int32_t* ids, const float* w, int n_tok, int K, int n_embd,
                     float* ret, uint32_t* done, uint32_t* flag, const uint32_t* ctr, void* stream);
-void ep_zero_foreign(const int32_t* ids, const int32_t* res0, float* w, float* parts, int n_ent, int n_embd, void* stream);
+void ep_zero_foreign(const int32_t* ids0, float* w, float* parts, int n_ent, int n_embd, void* stream);
 void ep_add_rows(float* out, const float* y, int n_tok, int n_embd, void* stream);
 
 }  // namespace strata::kernels
