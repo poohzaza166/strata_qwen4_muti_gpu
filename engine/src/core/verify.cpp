@@ -1448,6 +1448,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
 #if defined(STRATA_HAVE_Q4S)
         nat_xr_ = (had_gu_any || q4s_any) ? b.take<float>(T * N) : nullptr;
+        nat_xq8_ = q4s_any ? b.take<int8_t>(T * N) : nullptr;
+        nat_xs8_ = q4s_any ? b.take<float>(T * N / 64) : nullptr;
         hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
             std::max<uint64_t>(
                 strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
@@ -3682,6 +3684,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if defined(STRATA_HAVE_Q4S)
             if (f.gu_type == strata::core::kNativeTypeQ4s && f.d_type == strata::core::kNativeTypeQ4s) {
                 strata::kernels::q4s_fwht128(xm, nat_xr_ + (size_t) tb * N, n, (int) N, cs);
+                if (strata::kernels::q4s_q8_enabled() && strata::kernels::q4s_q8_shape_ok((int) f.n_embd, (int) f.n_ff))
+                    strata::kernels::q4s_q8_rows(nat_xr_ + (size_t) tb * N, nat_xq8_ + (size_t) tb * N,
+                                                 nat_xs8_ + (size_t) tb * (N / 64), n, (int) N, cs);
             } else if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
 #else
             if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
@@ -3745,9 +3750,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if defined(STRATA_HAVE_Q4S)
                 const auto& f = lay.fmt[(size_t) l];
                 if (f.gu_type == strata::core::kNativeTypeQ4s && f.d_type == strata::core::kNativeTypeQ4s) {
-                    strata::kernels::q4s_expert_grouped(gp, gs, gn, p_dst, p_tok, cap, cap,
-                                                        nat_xr_ + (size_t) tb * N, hit_scratch_, dst_buf,
-                                                        (int) f.n_embd, (int) f.n_ff, cs, gy);
+                    if (!(strata::kernels::q4s_q8_enabled() &&
+                          strata::kernels::q4s_expert_grouped_q8(gp, gs, gn, p_dst, p_tok, cap, cap,
+                                                                 nat_xq8_ + (size_t) tb * N, nat_xs8_ + (size_t) tb * (N / 64),
+                                                                 hit_scratch_, dst_buf, (int) f.n_embd, (int) f.n_ff, cs, gy)))
+                        strata::kernels::q4s_expert_grouped(gp, gs, gn, p_dst, p_tok, cap, cap,
+                                                            nat_xr_ + (size_t) tb * N, hit_scratch_, dst_buf,
+                                                            (int) f.n_embd, (int) f.n_ff, cs, gy);
                 } else {
                     // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
 #if STRATA_EXPERT_NIBBLE_BUILT

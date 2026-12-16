@@ -1,0 +1,27 @@
+// include/strata/kernels/ep_kernels.hpp (qwen4-tp) - two-card expert parallelism without P2P (src/kernels/cuda/ep_kernels.cu)
+#pragma once
+#include <cstddef>
+#include <cstdint>
+
+namespace strata::kernels {
+
+/// One layer's expert input as card 0 sends it: routing ids and weights (n_tok x K), the int8 rotated input and its
+/// per-64 scales (q4s_q8_rows).  Every size is a multiple of 16 bytes for Qwen4 (K 8, n_embd 2048).
+struct EpInbox {
+    int32_t* ids = nullptr;
+    float* w = nullptr;
+    int8_t* xq = nullptr;
+    float* xs = nullptr;
+};
+
+void ep_bump(uint32_t* ctr, void* stream);
+void ep_push(const EpInbox& src, const EpInbox& inbox, int n_tok, int K, int n_embd, uint32_t* flag, const uint32_t* ctr,
+             void* stream);
+void ep_wait(const uint32_t* flag, const uint32_t* ctr, uint32_t spin_max, uint32_t* err, uint32_t code, void* stream);
+void ep_pull(const EpInbox& inbox, const EpInbox& dst, int n_tok, int K, int n_embd, void* stream);
+void ep_reduce_send(const float* rows, const int32_t* ids, const float* w, const int32_t* res, int n_tok, int K, int n_embd,
+                    float* ret, uint32_t* done, uint32_t* flag, const uint32_t* ctr, void* stream);
+void ep_zero_foreign(const int32_t* ids, const int32_t* res0, float* w, float* parts, int n_ent, int n_embd, void* stream);
+void ep_add_rows(float* out, const float* y, int n_tok, int n_embd, void* stream);
+
+}  // namespace strata::kernels

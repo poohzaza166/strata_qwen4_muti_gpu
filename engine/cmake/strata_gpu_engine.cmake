@@ -109,6 +109,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/platform/direct_file.cpp)
   if(STRATA_HAVE_Q4S_BUILD)   # the Qwen4 .strata (Q4S) experts' kernels: the q4_lite shape only (cmake/strata_geometry.cmake)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/q4s_expert.cu)
+    if(NOT STRATA_ENABLE_HIP)   # qwen4-tp: two-card expert parallelism over mapped host memory
+      target_sources(strata_kernels PRIVATE src/kernels/cuda/ep_kernels.cu)
+    endif()
   endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE

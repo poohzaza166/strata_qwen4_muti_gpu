@@ -82,4 +82,15 @@ void q4s_prefill_grouped_host(const uint64_t* host_grp_ptr, const int32_t* host_
 /// Returns true if the current device supports the CUDA sm_70+ Tensor-Core prefill path.
 bool q4s_prefill_tc_available(int device = -1);
 
+// qwen4-tp: int8-activation (dp4a) decode/verify path.  q4s_q8_rows quantizes rotated rows (width % 128 == 0) to int8
+// with one scale per 64; q4s_expert_grouped_q8 is q4s_expert_grouped on those (same scratch size).  It returns false
+// for a shape it has no kernel for (then call q4s_expert_grouped).  STRATA_Q4S_Q8=0 turns the path off.
+bool q4s_q8_enabled();
+bool q4s_q8_shape_ok(int n_embd, int n_ff);
+void q4s_q8_rows(const float* x, int8_t* xq, float* xs, int n_rows, int width, void* stream);
+bool q4s_expert_grouped_q8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups_dev,
+                           const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                           const int8_t* xq, const float* xs, void* scratch, float* out_f32,
+                           int n_embd, int n_ff, void* stream, int64_t grid_groups = 0);
+
 }  // namespace strata::kernels

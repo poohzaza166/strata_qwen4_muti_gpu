@@ -1718,3 +1718,265 @@ void q4s_prefill_grouped_host(const uint64_t* host_grp_ptr, const int32_t* host_
 }
 
 }  // namespace strata::kernels
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+
+// =====================================================================================================================
+// qwen4-tp: int8-activation (dp4a) decode/verify path for Q4S experts.
+// The original grouped GEMV decodes every weight to float and runs float FMAs: on an RTX 3060 it reaches ~35-40 GB/s
+// (the same bytes read alone: ~220 GB/s), so it is bound by instruction latency, not memory.  Here the FWHT-rotated
+// activations are quantized to int8 with one scale per 64 values (the weights' sub-scale group), and each lane's 8
+// weights meet them in two dp4a.  ~1% relative RMS difference against the exact path (bench/bench_q4s.cu); about 2x
+// faster.  STRATA_Q4S_Q8=0 keeps the exact path.
+// =====================================================================================================================
+namespace strata::kernels {
+namespace {
+
+// one warp per 128 floats: per-64 absmax int8 (lanes 0-15 hold the first 64 values, 16-31 the second)
+__device__ __forceinline__ void q8_store_128(float v0, float v1, float v2, float v3, int lane, int8_t* q128, float* s2) {
+    float m = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+    for (int off = 8; off >= 1; off >>= 1) m = fmaxf(m, __shfl_xor_sync(kFullMask, m, off));
+    const float inv = m > 0.0f ? 127.0f / m : 0.0f;
+    const uint32_t b0 = static_cast<uint32_t>(__float2int_rn(v0 * inv)) & 0xFFu;
+    const uint32_t b1 = static_cast<uint32_t>(__float2int_rn(v1 * inv)) & 0xFFu;
+    const uint32_t b2 = static_cast<uint32_t>(__float2int_rn(v2 * inv)) & 0xFFu;
+    const uint32_t b3 = static_cast<uint32_t>(__float2int_rn(v3 * inv)) & 0xFFu;
+    reinterpret_cast<uint32_t*>(q128)[lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    if ((lane & 15) == 0) s2[lane >> 4] = m * (1.0f / 127.0f);
+}
+
+// rows of already rotated floats -> int8 + per-64 scales
+__global__ void __launch_bounds__(128) k_q4s_q8_rows(const float* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xs, int n128) {
+    const int blk = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    if (blk >= n128) return;
+    const float4 f = reinterpret_cast<const float4*>(x + static_cast<size_t>(blk) * 128)[lane];
+    q8_store_128(f.x, f.y, f.z, f.w, lane, xq + static_cast<size_t>(blk) * 128, xs + static_cast<size_t>(blk) * 2);
+}
+
+// Stage 2 with int8 output: a = FWHT128((silu(gate) * up) / S_xd), quantized per 64
+__global__ void __launch_bounds__(256)
+k_q4s_grouped_act_q8(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                     const int32_t* __restrict__ n_groups_dev, int cap_groups, const float* __restrict__ gu_scratch,
+                     int8_t* __restrict__ aq, float* __restrict__ as, int n_ff) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int nwarps = static_cast<int>(blockDim.x) >> 5;
+    const int n128 = n_ff >> 7;
+    const int ng = n_groups_dev ? min(n_groups_dev[0], cap_groups) : cap_groups;
+    for (int g = static_cast<int>(blockIdx.x); g < ng; g += static_cast<int>(gridDim.x)) {
+        const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+        if (!blob) continue;
+        const int s0 = grp_start[g];
+        const int s1 = grp_start[g + 1];
+        if (s1 <= s0) continue;
+        const Q4sBlobHeader* hdr = reinterpret_cast<const Q4sBlobHeader*>(blob);
+        const bool has_sxd = ((hdr->flags & kQ4sFlagHasSxd) != 0) && (hdr->sxd_off >= 0);
+        const __half* sxd = has_sxd ? reinterpret_cast<const __half*>(blob + kQ4sHeaderBytes + hdr->sxd_off) : nullptr;
+        for (int e = s0; e < s1; ++e) {
+            const float* g_row = gu_scratch + static_cast<size_t>(e) * static_cast<size_t>(2 * n_ff);
+            for (int b = warp; b < n128; b += nwarps) {
+                const int idx = b * 128 + lane * 4;
+                float v0 = q4_silu(g_row[idx + 0]) * g_row[n_ff + idx + 0];
+                float v1 = q4_silu(g_row[idx + 1]) * g_row[n_ff + idx + 1];
+                float v2 = q4_silu(g_row[idx + 2]) * g_row[n_ff + idx + 2];
+                float v3 = q4_silu(g_row[idx + 3]) * g_row[n_ff + idx + 3];
+                if (sxd != nullptr) {
+                    v0 /= __half2float(sxd[idx + 0]);
+                    v1 /= __half2float(sxd[idx + 1]);
+                    v2 /= __half2float(sxd[idx + 2]);
+                    v3 /= __half2float(sxd[idx + 3]);
+                }
+                fwht128_warp(v0, v1, v2, v3, lane);
+                q8_store_128(v0, v1, v2, v3, lane, aq + static_cast<size_t>(e) * n_ff + static_cast<size_t>(b) * 128,
+                             as + static_cast<size_t>(e) * (n_ff / 64) + static_cast<size_t>(b) * 2);
+            }
+        }
+    }
+}
+
+// RPW rows per warp, the superblock loop unrolled (NSB = K / 256), up to 4 entries per pass over a row's weights
+template <bool DN, int C, int NSB, int RPW>
+__device__ __forceinline__ void q8_rows(const uint8_t* __restrict__ wbase, int row0, int rows,
+                                        const int32_t* __restrict__ ent_dst, const int32_t* __restrict__ ent_tok,
+                                        const int8_t* __restrict__ xq, const float* __restrict__ xs, float* __restrict__ out,
+                                        int s0, int s1, const uint32_t* s_tab, int lane) {
+    constexpr int SBB = sb_bytes(C);
+    constexpr int K = NSB * 256;
+    constexpr bool SGN = code_signed(C);
+    constexpr int HALF2 = static_cast<int>(2.0f * sk_half(C));
+    const int g_sub = lane >> 3;
+    const int idx0 = lane * 8;
+    for (int e0 = s0; e0 < s1; e0 += 4) {
+        const int cnt = min(4, s1 - e0);
+        const int t0 = DN ? (e0 + 0) : ent_tok[e0 + 0];
+        const int t1 = (cnt > 1) ? (DN ? (e0 + 1) : ent_tok[e0 + 1]) : t0;
+        const int t2 = (cnt > 2) ? (DN ? (e0 + 2) : ent_tok[e0 + 2]) : t0;
+        const int t3 = (cnt > 3) ? (DN ? (e0 + 3) : ent_tok[e0 + 3]) : t0;
+        float a[RPW][4];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) { a[r][0] = 0.0f; a[r][1] = 0.0f; a[r][2] = 0.0f; a[r][3] = 0.0f; }
+#pragma unroll
+        for (int sb = 0; sb < NSB; ++sb) {
+            const int xo = sb * 256 + idx0;
+            const int so = sb * 4 + g_sub;
+            const int2 x0 = *reinterpret_cast<const int2*>(xq + static_cast<size_t>(t0) * K + xo);
+            const int2 x1 = *reinterpret_cast<const int2*>(xq + static_cast<size_t>(t1) * K + xo);
+            const int2 x2 = *reinterpret_cast<const int2*>(xq + static_cast<size_t>(t2) * K + xo);
+            const int2 x3 = *reinterpret_cast<const int2*>(xq + static_cast<size_t>(t3) * K + xo);
+            const float c0 = xs[static_cast<size_t>(t0) * (K / 64) + so], c1 = xs[static_cast<size_t>(t1) * (K / 64) + so];
+            const float c2 = xs[static_cast<size_t>(t2) * (K / 64) + so], c3 = xs[static_cast<size_t>(t3) * (K / 64) + so];
+            int u0 = 0, u1 = 0, u2 = 0, u3 = 0;   // the unsigned codes' offset: half * sum of the int8 activations
+            if constexpr (!SGN) {
+                u0 = __dp4a(0x01010101, x0.x, __dp4a(0x01010101, x0.y, 0)) * HALF2;
+                u1 = __dp4a(0x01010101, x1.x, __dp4a(0x01010101, x1.y, 0)) * HALF2;
+                u2 = __dp4a(0x01010101, x2.x, __dp4a(0x01010101, x2.y, 0)) * HALF2;
+                u3 = __dp4a(0x01010101, x3.x, __dp4a(0x01010101, x3.y, 0)) * HALF2;
+            }
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const int row = min(row0 + r, rows - 1);
+                const uint8_t* blk = wbase + (static_cast<size_t>(row) * NSB + sb) * SBB;
+                const float D = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(blk)));
+                float eff = D * div255(blk[2 + g_sub]);
+                uint32_t w0, w1;
+                unpack8<C>(blk, lane, s_tab, w0, w1);
+                if constexpr (!SGN) eff *= 0.5f;
+                const int d0 = __dp4a(static_cast<int>(w0), x0.x, __dp4a(static_cast<int>(w1), x0.y, 0));
+                a[r][0] = fmaf(eff * c0, SGN ? static_cast<float>(d0) : static_cast<float>(2 * d0 - u0), a[r][0]);
+                if (cnt > 1) {
+                    const int d1 = __dp4a(static_cast<int>(w0), x1.x, __dp4a(static_cast<int>(w1), x1.y, 0));
+                    a[r][1] = fmaf(eff * c1, SGN ? static_cast<float>(d1) : static_cast<float>(2 * d1 - u1), a[r][1]);
+                }
+                if (cnt > 2) {
+                    const int d2 = __dp4a(static_cast<int>(w0), x2.x, __dp4a(static_cast<int>(w1), x2.y, 0));
+                    a[r][2] = fmaf(eff * c2, SGN ? static_cast<float>(d2) : static_cast<float>(2 * d2 - u2), a[r][2]);
+                }
+                if (cnt > 3) {
+                    const int d3 = __dp4a(static_cast<int>(w0), x3.x, __dp4a(static_cast<int>(w1), x3.y, 0));
+                    a[r][3] = fmaf(eff * c3, SGN ? static_cast<float>(d3) : static_cast<float>(2 * d3 - u3), a[r][3]);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const int row = row0 + r;
+            const float v0 = warp_sum(a[r][0]);
+            const float v1 = (cnt > 1) ? warp_sum(a[r][1]) : 0.0f;
+            const float v2 = (cnt > 2) ? warp_sum(a[r][2]) : 0.0f;
+            const float v3 = (cnt > 3) ? warp_sum(a[r][3]) : 0.0f;
+            if (lane == 0 && row < rows) {
+                if constexpr (DN) {
+                    out[static_cast<size_t>(ent_dst ? ent_dst[e0] : e0) * rows + row] = v0;
+                    if (cnt > 1) out[static_cast<size_t>(ent_dst ? ent_dst[e0 + 1] : e0 + 1) * rows + row] = v1;
+                    if (cnt > 2) out[static_cast<size_t>(ent_dst ? ent_dst[e0 + 2] : e0 + 2) * rows + row] = v2;
+                    if (cnt > 3) out[static_cast<size_t>(ent_dst ? ent_dst[e0 + 3] : e0 + 3) * rows + row] = v3;
+                } else {
+                    out[static_cast<size_t>(e0) * rows + row] = v0;
+                    if (cnt > 1) out[static_cast<size_t>(e0 + 1) * rows + row] = v1;
+                    if (cnt > 2) out[static_cast<size_t>(e0 + 2) * rows + row] = v2;
+                    if (cnt > 3) out[static_cast<size_t>(e0 + 3) * rows + row] = v3;
+                }
+            }
+        }
+    }
+}
+
+template <bool DN, int NSB, int RPW, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+k_q4s_grouped_q8(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                 const int32_t* __restrict__ n_groups_dev, int cap_groups,
+                 const int32_t* __restrict__ ent_dst, const int32_t* __restrict__ ent_tok,
+                 const int8_t* __restrict__ xq, const float* __restrict__ xs, float* __restrict__ out, int rows,
+                 const uint32_t* __restrict__ e8p, const uint32_t* __restrict__ trit) {
+    __shared__ __align__(16) uint32_t s_tab[512];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * WARPS + (tid >> 5)) * RPW;
+    const int ng = n_groups_dev ? min(n_groups_dev[0], cap_groups) : cap_groups;
+    int tab_kind = 0;
+    for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
+        const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+        if (!blob) continue;
+        const int s0 = grp_start[g];
+        const int s1 = grp_start[g + 1];
+        if (s1 <= s0) continue;
+        const Q4sBlobHeader* hdr = reinterpret_cast<const Q4sBlobHeader*>(blob);
+        const int code = DN ? static_cast<int>(hdr->dn_code) : static_cast<int>(hdr->gu_code);
+        ensure_tab_dyn(code, tab_kind, s_tab, e8p, trit, tid, WARPS * 32);
+        const uint8_t* wbase = blob + kQ4sHeaderBytes + (DN ? hdr->dn_off : hdr->gu_off);
+        if (row0 >= rows) continue;
+        switch (code) {
+        case 1: q8_rows<DN, 1, NSB, RPW>(wbase, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, s_tab, lane); break;
+        case 2: q8_rows<DN, 2, NSB, RPW>(wbase, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, s_tab, lane); break;
+        case 3: q8_rows<DN, 3, NSB, RPW>(wbase, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, s_tab, lane); break;
+        case 4: q8_rows<DN, 4, NSB, RPW>(wbase, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, s_tab, lane); break;
+        case 5: q8_rows<DN, 5, NSB, RPW>(wbase, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, s_tab, lane); break;
+        case 6: q8_rows<DN, 6, NSB, RPW>(wbase, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, s_tab, lane); break;
+        case 7: q8_rows<DN, 7, NSB, RPW>(wbase, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, s_tab, lane); break;
+        case 8: q8_rows<DN, 8, NSB, RPW>(wbase, row0, rows, ent_dst, ent_tok, xq, xs, out, s0, s1, s_tab, lane); break;
+        default: break;
+        }
+    }
+}
+
+constexpr int kQ8GuRpw = 2, kQ8DnRpw = 4, kQ8Warps = 4;   // bench_q4s.cu: "v3 gu 2x4 dn 4x4"
+
+}  // namespace
+
+bool q4s_q8_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q4S_Q8");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return on;
+}
+
+bool q4s_q8_shape_ok(int n_embd, int n_ff) { return n_embd == 2048 && n_ff == 512; }
+
+void q4s_q8_rows(const float* x, int8_t* xq, float* xs, int n_rows, int width, void* stream) {
+    const int n128 = n_rows * (width / 128);
+    if (n128 <= 0) return;
+    k_q4s_q8_rows<<<(n128 + 3) / 4, 128, 0, static_cast<cudaStream_t>(stream)>>>(x, xq, xs, n128);
+}
+
+bool q4s_expert_grouped_q8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups_dev,
+                           const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                           const int8_t* xq, const float* xs, void* scratch, float* out_f32,
+                           int n_embd, int n_ff, void* stream, int64_t grid_groups) {
+    if (!q4s_q8_shape_ok(n_embd, n_ff)) return false;
+    if (cap_groups <= 0 || cap_entries <= 0) return true;
+    int dev = 0;
+    const uint32_t* e8p = nullptr;
+    const uint32_t* trit = nullptr;
+    get_tables_for_current(dev, e8p, trit);
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const int gy = static_cast<int>((grid_groups > 0 && grid_groups < cap_groups) ? grid_groups : cap_groups);
+    const int cap_g = static_cast<int>(cap_groups);
+    // scratch: [gate/up floats, cap x 2 n_ff][act int8, cap x n_ff][act scales, cap x n_ff/64]: inside q4s_expert_scratch_bytes
+    const size_t gu_bytes = ((static_cast<size_t>(cap_entries) * static_cast<size_t>(2 * n_ff) * sizeof(float)) + 255u) & ~size_t(255);
+    const size_t aq_bytes = ((static_cast<size_t>(cap_entries) * static_cast<size_t>(n_ff)) + 255u) & ~size_t(255);
+    float* gu = static_cast<float*>(scratch);
+    int8_t* aq = reinterpret_cast<int8_t*>(static_cast<uint8_t*>(scratch) + gu_bytes);
+    float* as = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + gu_bytes + aq_bytes);
+    {
+        constexpr int rpb = kQ8GuRpw * kQ8Warps;
+        k_q4s_grouped_q8<false, 8, kQ8GuRpw, kQ8Warps><<<dim3((2 * n_ff + rpb - 1) / rpb, gy), kQ8Warps * 32, 0, s>>>(
+            grp_ptr, grp_start, n_groups_dev, cap_g, ent_dst, ent_tok, xq, xs, gu, 2 * n_ff, e8p, trit);
+    }
+    {
+        const int nwarps = std::min(8, std::max(1, n_ff / 128));
+        k_q4s_grouped_act_q8<<<gy, nwarps * 32, 0, s>>>(grp_ptr, grp_start, n_groups_dev, cap_g, gu, aq, as, n_ff);
+    }
+    {
+        constexpr int rpb = kQ8DnRpw * kQ8Warps;
+        k_q4s_grouped_q8<true, 2, kQ8DnRpw, kQ8Warps><<<dim3((n_embd + rpb - 1) / rpb, gy), kQ8Warps * 32, 0, s>>>(
+            grp_ptr, grp_start, n_groups_dev, cap_g, ent_dst, ent_tok, aq, as, out_f32, n_embd, e8p, trit);
+    }
+    return true;
+}
+
+}  // namespace strata::kernels
+
+#endif
