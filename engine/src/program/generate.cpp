@@ -11308,12 +11308,26 @@ int main(int argc, char** argv) {
         }
         auto bytes_of = [&](int64_t l, int64_t e) { return (uint64_t) lay.blob_bytes(l, e); };
         auto b256 = [&](int64_t l, int64_t e) { return (bytes_of(l, e) + 255) / 256 * 256; };
+        // qwen4-tp: the output head's last rows go to card 1 (STRATA_EP_HEAD_SHARE of the vocabulary, 0 = off): sized
+        // here (kept out of the expert budget), copied after the expert cache is filled and checked
+        int64_t ep_head_v0 = 0, ep_head_v1 = 0;
+        size_t ep_head_rb = 0;
+        {
+            const char* hs = std::getenv("STRATA_EP_HEAD_SHARE");
+            const double hshare = hs != nullptr ? std::max(0.0, std::min(0.8, std::atof(hs))) : 0.40;
+            if (hshare > 0.0 && native_head.loaded() && native_head.type() == 8 && !native_head.is_split()) {
+                ep_head_v1 = (int64_t) ((int64_t) n_vocab * hshare);
+                ep_head_v0 = (int64_t) n_vocab - ep_head_v1;
+                ep_head_rb = native_head.row_bytes();
+            }
+        }
         size_t free_b = 0, total_b = 0;
         {
             strata::core::OnDevice od(o.ep_device);
             if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); free_b = 0; }
         }
-        const uint64_t budget = free_b > reserve ? (uint64_t) free_b - reserve : 0;
+        const uint64_t head_b = (uint64_t) ep_head_v1 * (uint64_t) ep_head_rb;
+        const uint64_t budget = free_b > reserve + head_b ? (uint64_t) free_b - reserve - head_b : 0;
         std::vector<std::pair<int32_t, int32_t>> pick;   // card 1's experts, in fill order
         std::vector<uint8_t> on1((size_t) (L * E), 0);
         ep_hand.assign((size_t) (L * E), 0);
@@ -11435,6 +11449,21 @@ int main(int argc, char** argv) {
             ep_cfg.slot_off1 = d_off1;
             ep_cfg.blob1 = (int64_t) lay.max_blob;
             ep_cfg.h_hand = ep_hand.data();
+            if (ep_head_v1 > 0) {
+                uint8_t* h1 = nullptr;
+                const size_t hb = (size_t) ep_head_v1 * ep_head_rb;
+                if (cudaMalloc((void**) &h1, hb) == cudaSuccess &&
+                    cudaMemcpyPeer(h1, o.ep_device, (const uint8_t*) native_head.weights() + (size_t) ep_head_v0 * ep_head_rb,
+                                   native_head.device(), hb) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess) {
+                    ep_cfg.head1 = h1;
+                    ep_cfg.head_row0 = ep_head_v0;
+                    std::fprintf(stderr, "strata generate: expert parallel: card %d holds the head's last %lld rows (%.0f MiB)\n",
+                                 o.ep_device, (long long) ep_head_v1, (double) hb / 1048576.0);
+                } else {
+                    const cudaError_t he = cudaGetLastError();
+                    std::fprintf(stderr, "strata generate: expert parallel: the head split is off (%s)\n", cudaGetErrorString(he));
+                }
+            }
             const int64_t E1 = E;
             const int ep_dev = o.ep_device;
             ep_cfg.cover = [&ep_cache, &ep_h_res1, &ep_hand, &ep_hand_cold, &ep_hand_next, &ep_d_res1, srcp, E1, ep_dev](

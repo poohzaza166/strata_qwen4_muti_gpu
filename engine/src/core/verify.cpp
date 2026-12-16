@@ -4238,6 +4238,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                                nf_dst, strata::kernels::kNonfiniteBlocks)) {
                         head_bitplane_used_ = true;
+                    } else if (ep_rec && ep_head_ && h0 == 0 && HT == T) {   // qwen4-tp: card 1 computes the head's last rows
+                        const int64_t er = ep_rings_ - 1;
+                        const size_t xqb = (size_t) HT * (size_t) (N / 32) * 36;
+                        strata::kernels::ep_send(xq_ + xq_off, xqb, ep_hbox_, ep_hdone0_, ep_flags_ + (size_t) er * 32, ep_ctr0_, 1, cs);
+                        native_mmvq(head_->type(), head_->weights(), xq_ + xq_off, ep_htmp0_, (int) N, (int) ep_hv0_, HT, cs);
+                        strata::kernels::ep_wait(ep_flags_ + (size_t) er * 32 + 16, ep_ctr0_, ep_spin_, ep_err_, 0x10000u + 0xFFFFu, cs);
+                        strata::kernels::ep_head_merge(head_logits_, ep_htmp0_, ep_hret_, HT, (int) ep_hv0_, (int) ep_hv1_, cs);
                     } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
                         if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
                         strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
@@ -8029,6 +8036,26 @@ bool Verifier::ep_init(std::string& err) {
             !ck(cudaDeviceSynchronize(), "card 1 setup"))
             return false;
     }
+    if (ep_cfg_.head1 != nullptr && head_ != nullptr && head_->loaded() && head_->type() == 8 && !head_->is_split() &&
+        ep_cfg_.head_row0 > 0 && ep_cfg_.head_row0 < n_vocab_) {
+        ep_hv0_ = ep_cfg_.head_row0;
+        ep_hv1_ = n_vocab_ - ep_cfg_.head_row0;
+        const size_t xqb = (size_t) MT * (size_t) (N / 32) * 36;
+        if (!ck(cudaMalloc((void**) &ep_htmp0_, (size_t) MT * (size_t) ep_hv0_ * 4), "head rows (card 0)") ||
+            !ck(cudaMalloc((void**) &ep_hdone0_, 64), "head counter") || !ck(cudaMemset(ep_hdone0_, 0, 64), "head counter") ||
+            !ck(cudaHostAlloc((void**) &ep_hbox_, (xqb + 255) / 256 * 256, mf), "head inbox") ||
+            !ck(cudaHostAlloc((void**) &ep_hret_, (size_t) MT * (size_t) ep_hv1_ * 4 + 256, mf), "head return"))
+            return false;
+        OnDevice od(d1);
+        if (!ck(cudaMalloc((void**) &ep_hxq1_, (xqb + 255) / 256 * 256), "card 1 head input") ||
+            !ck(cudaMalloc((void**) &ep_hlog1_, (size_t) MT * (size_t) ep_hv1_ * 4 + 256), "card 1 head rows") ||
+            !ck(cudaMalloc((void**) &ep_hdone1_, 64), "card 1 head counter") || !ck(cudaMemset(ep_hdone1_, 0, 64), "card 1 head counter") ||
+            !ck(cudaDeviceSynchronize(), "card 1 head setup"))
+            return false;
+        ep_head_ = true;
+        std::fprintf(stderr, "strata verify: expert parallel: the output head split, rows 0..%lld on card 0, the other %lld on card %d\n",
+                     (long long) ep_hv0_, (long long) ep_hv1_, d1);
+    }
     ep_ready_ = true;
     std::fprintf(stderr, "strata verify: expert parallel with card %d (no peer access: %.1f MiB of mapped exchange, %d layer rings)\n",
                  d1, (double) (ep_inbox_b_ + (size_t) (MT * N) * 4 + 128) * ep_rings_ / 1048576.0, ep_rings_);
@@ -8077,6 +8104,15 @@ bool Verifier::record_peer_graph(int T, std::string& err) {
             strata::kernels::ep_reduce_send(ep_rows1_, ep_ids1_, ep_w1_, T, (int) K, (int) N,
                                             ep_ret_ + (size_t) er * (size_t) (MT * N), ep_done1_,
                                             ep_flags_ + (size_t) er * 32 + 16, ep_ctr1_, ep_s_);
+        }
+        if (ep_head_) {   // the head's last rows on this card
+            const int64_t er = ep_rings_ - 1;
+            const size_t xqb = (size_t) T * (size_t) (N / 32) * 36;
+            strata::kernels::ep_wait(ep_flags_ + (size_t) er * 32, ep_ctr1_, ep_spin_, ep_err_, 0x20000u + 0xFFFFu, ep_s_);
+            strata::kernels::ep_recv(ep_hbox_, ep_hxq1_, xqb, ep_s_);
+            strata::kernels::native_mmvq(8, ep_cfg_.head1, ep_hxq1_, ep_hlog1_, (int) N, (int) ep_hv1_, T, ep_s_);
+            strata::kernels::ep_send(ep_hlog1_, (size_t) T * (size_t) ep_hv1_ * 4, ep_hret_, ep_hdone1_,
+                                     ep_flags_ + (size_t) er * 32 + 16, ep_ctr1_, 32, ep_s_);
         }
     } catch (const std::exception& e) {
         rerr = std::string("verify: expert parallel: ") + e.what();

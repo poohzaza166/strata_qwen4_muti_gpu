@@ -29,6 +29,13 @@ void ep_reduce_send(const float* rows, const int32_t* ids, const float* w, int n
 void ep_zero_foreign(const int32_t* ids0, float* w, float* parts, int n_ent, int n_embd, void* stream);
 void ep_add_rows(float* out, const float* y, int n_tok, int n_embd, void* stream);
 
+/// bytes (a multiple of 16) to mapped memory from `blocks` blocks; the last one stores *ctr in *flag (done: zeroed counter)
+void ep_send(const void* src, size_t bytes, void* box, uint32_t* done, uint32_t* flag, const uint32_t* ctr, int blocks,
+             void* stream);
+/// mapped memory -> VRAM, never a cached copy
+void ep_recv(const void* box, void* dst, size_t bytes, void* stream);
+/// logits [T][V0 + V1] = card 0's [T][V0] then card 1's [T][V1] (mapped)
+void ep_head_merge(float* logits, const float* l0, const float* l1, int T, int V0, int V1, void* stream);
 /// Q8_0 rows -> Q4_0 rows (n_blocks blocks of 32 values), ggml layouts and rounding.
 void q8_0_to_q4_0_rows(const void* in, void* out, int64_t n_blocks, void* stream);
 

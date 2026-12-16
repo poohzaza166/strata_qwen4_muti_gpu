@@ -112,6 +112,8 @@ struct VerifyEp {
     const unsigned long long* slot_off1 = nullptr;    ///< card 1's per-slot byte offsets (device table on card 1), or null
     int64_t blob1 = 0;
     const uint8_t* h_hand = nullptr;                  ///< host [n_layers * n_expert]: 1 = card 1 computes it in decode
+    const uint8_t* head1 = nullptr;                   ///< card 1: the output head's rows [head_row0, vocab) (Q8_0), or null
+    int64_t head_row0 = 0;                            ///< card 0 computes the head rows below this
     /// Called between windows with the (layer, expert) pairs on neither card: loads them on card 1 in the slots of
     /// hand-off experts (card 0 still holds those), updates card 1's tables (h_res1 too) and returns the hand-offs it
     /// gave up in `victims`.  False: it could not cover them all (the window falls back to the doorbell graph).
@@ -948,7 +950,15 @@ private:
     void ep_cover();
     std::vector<uint8_t> ep_hand_h_;
     std::vector<uint8_t> ep_miss_prev_;
-    std::vector<uint8_t> ep_taken_;   // pairs card 1 took because card 0 lacked them (they may become hand-offs again)
+    std::vector<uint8_t> ep_taken_;
+    bool ep_head_ = false;              // the head split (VerifyEp.head1)
+    int64_t ep_hv0_ = 0, ep_hv1_ = 0;
+    float* ep_htmp0_ = nullptr;         // card 0: its rows' logits [T][V0]
+    uint8_t* ep_hbox_ = nullptr;        // mapped: the head's q8_1 input
+    float* ep_hret_ = nullptr;          // mapped: card 1's logits [T][V1]
+    uint32_t *ep_hdone0_ = nullptr, *ep_hdone1_ = nullptr;
+    uint8_t* ep_hxq1_ = nullptr;        // card 1
+    float* ep_hlog1_ = nullptr;   // pairs card 1 took because card 0 lacked them (they may become hand-offs again)
     uint8_t* ep_inbox_ = nullptr;     // mapped: per ring, ids | w | xq | xs
     float* ep_ret_ = nullptr;         // mapped: per ring, n_tok x n_embd
     uint32_t* ep_flags_ = nullptr;    // mapped: per ring, flag_in at +0, flag_ret at +16 (words)

@@ -255,6 +255,44 @@ __global__ void k_q8_0_to_q4_0(const uint8_t* __restrict__ in, uint8_t* __restri
     }
 }
 
+// bytes (multiple of 16) -> mapped memory from many blocks; the last block publishes the epoch
+__global__ void __launch_bounds__(256) k_ep_send(const uint4* __restrict__ src, uint4* dst, int n16, uint32_t* done,
+                                                 uint32_t* flag, const uint32_t* ctr) {
+    for (int i = (int) (blockIdx.x * 256 + threadIdx.x); i < n16; i += (int) (gridDim.x * 256)) dst[i] = src[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(done, 1u) == gridDim.x - 1u) {
+        *done = 0u;
+        __threadfence_system();
+        *reinterpret_cast<volatile uint32_t*>(flag) = *ctr;
+    }
+}
+
+void ep_send(const void* src, size_t bytes, void* box, uint32_t* done, uint32_t* flag, const uint32_t* ctr, int blocks,
+             void* stream) {
+    k_ep_send<<<blocks, 256, 0, S(stream)>>>((const uint4*) src, (uint4*) box, n16(bytes), done, flag, ctr);
+}
+
+void ep_recv(const void* box, void* dst, size_t bytes, void* stream) {
+    const int n = n16(bytes);
+    k_ep_pull<<<(n + 255) / 256 < 32 ? (n + 255) / 256 : 32, 256, 0, S(stream)>>>((uint4*) dst, (const uint4*) box, n);
+}
+
+// logits [T][V0 + V1] from card 0's rows [T][V0] and card 1's [T][V1] (mapped)
+__global__ void __launch_bounds__(256) k_ep_head_merge(float* __restrict__ logits, const float* __restrict__ l0,
+                                                       const float* l1, int T, int V0, int V1) {
+    const int V = V0 + V1;
+    const int64_t n = (int64_t) T * V;
+    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n; i += (int64_t) gridDim.x * 256) {
+        const int t = (int) (i / V), r = (int) (i - (int64_t) t * V);
+        logits[i] = r < V0 ? l0[(int64_t) t * V0 + r] : __ldcv(l1 + (int64_t) t * V1 + (r - V0));
+    }
+}
+
+void ep_head_merge(float* logits, const float* l0, const float* l1, int T, int V0, int V1, void* stream) {
+    k_ep_head_merge<<<256, 256, 0, S(stream)>>>(logits, l0, l1, T, V0, V1);
+}
+
 void q8_0_to_q4_0_rows(const void* in, void* out, int64_t n_blocks, void* stream) {
     k_q8_0_to_q4_0<<<(unsigned) ((n_blocks + 255) / 256), 256, 0, S(stream)>>>((const uint8_t*) in, (uint8_t*) out, n_blocks);
 }
