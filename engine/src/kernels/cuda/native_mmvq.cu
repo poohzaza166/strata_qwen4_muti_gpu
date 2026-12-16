@@ -1603,7 +1603,10 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
         return false;
     } else {
         if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
-            if (!strata::core::rdna23_active()) return false;
+            // qwen4-tp: STRATA_Q80_B6=1 takes it on CUDA too (sm_86: the default Q8_0 layout reloads each column's
+            // activations for every row, L1-bound from 3 columns)
+            static const bool q80_cuda = [] { const char* v = std::getenv("STRATA_Q80_B6"); return v != nullptr && v[0] == '1'; }();
+            if (!strata::core::rdna23_active() && !q80_cuda) return false;
         }
         // b6_rows_mode() > 0 takes precedence over s26_tsum_on() on B6 formats so STRATA_TSUM=1 stays active on
         // HC Q8 (fused_gr.cu), BF16, and non-B6 MMVQ formats.
