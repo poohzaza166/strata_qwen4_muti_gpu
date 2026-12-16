@@ -263,6 +263,9 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <unordered_map>
 #include <vector>
 
+// vivy patch (STRATA_EP_STRIDE): the profile ranking before CUDA0's fill moved some hot pairs to the helper card
+static std::vector<std::pair<int32_t, int32_t>> g_ep_rank_orig;
+
 // STRATA_DF2_TAP_DUMP=FILE (research, off by default): every prompt tap batch the DFlash2 context takes is appended to FILE as
 // int64 pos0, int64 rows, then rows x floats_per_row float32 (the tap rows [rows][taps][n_embd]), for the layer-major / chunk-major
 // equivalence test (DF-08).  Nothing runs without the variable.
@@ -8394,8 +8397,12 @@ int main(int argc, char** argv) {
             bool remote = false;
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
             const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
+            // vivy patch: STRATA_KV_GROW_REMOTE=1 keeps the elastic K/V beside helper caches (--expert-cache-device1..3):
+            // the K/V only ever takes CUDA0's slots; the helpers keep their own fixed caches on their own cards.
+            const char* kgr = std::getenv("STRATA_KV_GROW_REMOTE");
+            const bool remote_ok = kgr != nullptr && kgr[0] == '1';
             const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
-                            !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
+                            !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && (!remote || remote_ok) &&
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
@@ -10306,6 +10313,26 @@ int main(int argc, char** argv) {
     // one layer can land in another layer's slot. Every expert in a layer is one size, so the per-layer list is
     // `quota` copies of that layer's own blob, in layer order. `--expert-cache N` stays the budget of N largest
     // blobs, and the quota is however many copies of every layer fit in it.
+    {   // vivy patch: STRATA_EP_STRIDE=N (expert parallel on unequal cards): every Nth pair of the ranked profile is moved
+        // behind the rest before CUDA0's cache is sized and filled, so CUDA0 holds the other hot pairs and the helper card
+        // (--expert-cache-device1, ranked by the original profile, hottest first) holds the moved ones: a token's routed
+        // experts are then computed on both cards at the same time.  --remote-expert-opt keeps CUDA0 from re-admitting them.
+        const char* sv = std::getenv("STRATA_EP_STRIDE");
+        const int stride = sv != nullptr ? std::atoi(sv) : 0;
+        if (stride >= 2 && o.expert_cache_remote[0] > 0 && g_ep_rank_orig.empty() && !profile.empty()) {
+            g_ep_rank_orig = profile;
+            std::vector<std::pair<int32_t, int32_t>> keep;
+            std::vector<std::pair<int32_t, int32_t>> moved;
+            for (size_t i = 0; i < profile.size(); ++i) {
+                if (i % (size_t) stride == (size_t) stride - 1) moved.push_back(profile[i]);
+                else keep.push_back(profile[i]);
+            }
+            keep.insert(keep.end(), moved.begin(), moved.end());
+            profile = keep;
+            std::fprintf(stderr, "strata generate: STRATA_EP_STRIDE=%d: every %dth ranked pair (%zu of %zu) moved behind CUDA0's share for the helper card\n",
+                         stride, stride, moved.size(), g_ep_rank_orig.size());
+        }
+    }
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
 #if defined(STRATA_HAVE_Q4S)
@@ -11135,7 +11162,7 @@ int main(int argc, char** argv) {
                                  "a CUDA0 expert cache and the expert pool\n");
             return 2;
         }
-        std::vector<std::pair<int32_t, int32_t>> ranked = profile;
+        std::vector<std::pair<int32_t, int32_t>> ranked = g_ep_rank_orig.empty() ? profile : g_ep_rank_orig;   // vivy patch
         if (!stages.empty()) {   // a layer split: CUDA0's share of the profile, then the later stages' pairs no cache holds
             for (auto& st : stages)
                 for (const auto& pr : st->profile)

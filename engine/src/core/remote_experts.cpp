@@ -7,6 +7,10 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/q4s_header.hpp"
+#include "strata/kernels/q4s_expert.hpp"
+#endif
 #include "strata/kernels/window_limits.hpp"
 
 #include <algorithm>
@@ -157,10 +161,17 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     std::vector<std::pair<int32_t, int32_t>> selected;
     selected.reserve((size_t) std::min<int64_t>(slots, layers * experts));
     std::vector<uint8_t> picked(claimed.size(), 0);
-    for (const auto& pair : ranked) {
+    // vivy patch: STRATA_REMOTE_OVERLAP=1 fills this card from the coldest ranked pairs upward, primary-resident ones
+    // included.  With --kv-grow the primary gives its coldest slots to the K/V as the context grows; those experts are
+    // then already here instead of on the CPU.  While the primary still holds one, begin() skips it (primary_res).
+    const char* ov = std::getenv("STRATA_REMOTE_OVERLAP");
+    const bool overlap = ov != nullptr && ov[0] == '1';
+    std::vector<std::pair<int32_t, int32_t>> order(ranked.begin(), ranked.end());
+    if (overlap) std::reverse(order.begin(), order.end());
+    for (const auto& pair : order) {
         if (pair.first < 0 || pair.first >= layers || pair.second < 0 || pair.second >= experts) continue;
         const size_t index = (size_t) pair.first * (size_t) experts + (size_t) pair.second;
-        if (primary.slot_of(pair.first, pair.second) < 0 && !claimed[index] && !picked[index]) {
+        if ((overlap || primary.slot_of(pair.first, pair.second) < 0) && !claimed[index] && !picked[index]) {
 #if defined(STRATA_HAVE_Q4S)
             const uint64_t bytes = lay.native ? (lay.blob_bytes(pair.first, pair.second) + 255) / 256 * 256 : lay.max_blob;
 #else
@@ -220,9 +231,24 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         close(); return false;
     }
 
-    const size_t scratch = std::max<size_t>(
+    size_t scratch = std::max<size_t>(
         (size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, H, FF),
         strata::kernels::native_expert_scratch_bytes(CAP, FF));
+    // vivy patch: a .strata (Q4S) layer on a helper card runs q4s_expert_grouped on an FWHT-128 rotated input,
+    // the same kernel the primary card uses; without it native_expert_grouped exits on gate/up type 150.
+    bool q4s_any = false;
+#if defined(STRATA_HAVE_Q4S)
+    q4s_any = lay.sk;
+    for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l)
+        if (lay.fmt[l].gu_type == strata::core::kNativeTypeQ4s && lay.fmt[l].d_type == strata::core::kNativeTypeQ4s) q4s_any = true;
+    if (q4s_any) {
+        scratch = std::max<size_t>(scratch, strata::kernels::q4s_expert_scratch_bytes(CAP, FF));
+        if (!strata::kernels::q4s_init(device)) {
+            err = "CUDA" + std::to_string(device) + " experts: Q4S device table initialization failed";
+            close(); return false;
+        }
+    }
+#endif
     const size_t meta_bytes = sizeof(RemoteMeta) + (remote_opt_ ? remote_opt_->metadata_bytes() : 0);
     const bool allocated =
         check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err, device) &&
@@ -235,7 +261,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         check(cudaMalloc((void**) &d_scales_, (size_t) CAP * (H / 32) * sizeof(float)), "activation scales", err, device) &&
         check(cudaMalloc(&d_scratch_, scratch), "scratch", err, device) &&
         check(cudaMalloc(&d_meta_, meta_bytes), "group metadata", err, device) &&
-        (!strata::kernels::cpu::hadamard_spec().any() ||
+        ((!strata::kernels::cpu::hadamard_spec().any() && !q4s_any) ||
          check(cudaMalloc((void**) &d_xr_, (size_t) CAP * H * sizeof(float)), "rotated input", err, device));
     if (!allocated) { close(); return false; }
     if (!check(cudaStreamCreateWithFlags(&read_stream_, cudaStreamNonBlocking), "cache read stream", err, device)) {
@@ -348,6 +374,17 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     if (lay.native) {
         const auto& fmt = lay.fmt[(size_t) layer];
         const float* xe = zero_copy_ ? z_x_ : d_x_;
+#if defined(STRATA_HAVE_Q4S)
+        if (fmt.gu_type == strata::core::kNativeTypeQ4s && fmt.d_type == strata::core::kNativeTypeQ4s) {
+            strata::kernels::q4s_fwht128(xe, d_xr_, (int) n_tok, (int) H, s);
+            strata::kernels::q4s_expert_grouped(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
+                                                groups_, (int64_t) dst_.size(), d_xr_, d_scratch_,
+                                                zero_copy_ && !reduce ? z_out_ : d_out_,
+                                                (int) fmt.n_embd, (int) fmt.n_ff, s);
+        } else {
+#else
+        {
+#endif
         if (fmt.had_gu) {   // APR: Hadamard-folded gate/up take H (s * x)
             strata::kernels::hadamard_rows(xe, d_xr_, n_tok, H, fmt.had_block, d_sx_, s);
             xe = d_xr_;
@@ -357,6 +394,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         if (fmt.had_d) { L.had_block = fmt.had_block; L.d_signs = d_sh_; }
         strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
                                                groups_, (int64_t) dst_.size(), d_q8_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s);
+        }
     } else {
         strata::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * H, s);
         strata::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,

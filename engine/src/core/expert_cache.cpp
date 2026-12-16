@@ -1,6 +1,7 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_cache_refuse.hpp"
+#include "strata/core/device.hpp"   // vivy patch: primary_device()
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
@@ -647,7 +648,12 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 #endif
     if (seg_req_ > 0) {   // #533: --vram-elastic: physical segments behind one address range (zeroed below)
         if (!open_segmented(want, err)) return false;
-    } else if (g_cache_vmm && vmm_available()) {
+    } else if (g_cache_vmm && vmm_available() && [] {
+                   // vivy patch: the VMM API is bound to the primary device (vmm.cpp api()); a helper card's cache
+                   // (--expert-cache-device1..3, opened on its own device) takes the plain cudaMalloc path below
+                   int cur = -1;
+                   return cudaGetDevice(&cur) == cudaSuccess && cur == primary_device();
+               }()) {
         // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)
         auto r = std::make_unique<VmmRange>();
         if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
