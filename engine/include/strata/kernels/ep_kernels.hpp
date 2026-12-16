@@ -29,4 +29,7 @@ void ep_reduce_send(const float* rows, const int32_t* ids, const float* w, int n
 void ep_zero_foreign(const int32_t* ids0, float* w, float* parts, int n_ent, int n_embd, void* stream);
 void ep_add_rows(float* out, const float* y, int n_tok, int n_embd, void* stream);
 
+/// Q8_0 rows -> Q4_0 rows (n_blocks blocks of 32 values), ggml layouts and rounding.
+void q8_0_to_q4_0_rows(const void* in, void* out, int64_t n_blocks, void* stream);
+
 }  // namespace strata::kernels

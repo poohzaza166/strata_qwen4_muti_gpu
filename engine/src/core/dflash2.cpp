@@ -1,5 +1,6 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
+#include "strata/kernels/ep_kernels.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/geometry.hpp"
 
@@ -568,7 +569,28 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     }
-    if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
+    int head_type = head->type();
+    if (const char* q4e = std::getenv("STRATA_DF2_HEAD_Q4"); q4e != nullptr && q4e[0] == '1' && head_type == 8 && dhead_ != nullptr &&
+        !dhead_shared_ && hw == dhead_ && N_ % 32 == 0) {
+        // qwen4-tp: the draft head as Q4_0 (about half the bytes the round's largest GEMV reads; drafts only, the
+        // verify window's head stays Q8_0, so the output is unchanged - only the acceptance can move)
+        const int64_t nb = head_rows * (N_ / 32);
+        uint8_t* q4 = nullptr;
+        if (cudaMalloc((void**) &q4, (size_t) nb * 18) == cudaSuccess) {
+            kernels::q8_0_to_q4_0_rows(dhead_, q4, nb, nullptr);
+            cudaDeviceSynchronize();
+            cudaFree(dhead_);
+            vram_ -= (uint64_t) (head_rows * row_bytes);
+            dhead_ = q4;
+            vram_ += (uint64_t) (nb * 18);
+            hw = dhead_;
+            head_type = 2;
+            std::fprintf(stderr, "strata dflash2: the draft head converted to Q4_0 (%.1f MiB; STRATA_DF2_HEAD_Q4)\n", nb * 18 / 1048576.0);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    if (!bind_raw(embed, hw, head_type, head_rows, vocab, err)) return false;
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
                  (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)

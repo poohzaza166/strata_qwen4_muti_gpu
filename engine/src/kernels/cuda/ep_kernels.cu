@@ -14,6 +14,7 @@
 #include "strata/kernels/ep_kernels.hpp"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <algorithm>
 
 namespace strata::kernels {
@@ -227,6 +228,35 @@ void ep_plan(const int32_t* ids, int n_ent, int K, const int32_t* res_layer, con
 void ep_add_rows(float* out, const float* y, int n_tok, int n_embd, void* stream) {
     const int n = n_tok * n_embd;
     k_ep_add_rows<<<(n / 4 + 255) / 256, 256, 0, S(stream)>>>(out, y, n);
+}
+
+
+// qwen4-tp: Q8_0 rows -> Q4_0 rows (ggml layouts: {half d; int8 q[32]} -> {half d; uint8 q[16]}, low nibbles the first
+// 16 values), for the DFlash2 draft head (STRATA_DF2_HEAD_Q4): ggml's rounding (d = the signed extreme / -8).
+__global__ void k_q8_0_to_q4_0(const uint8_t* __restrict__ in, uint8_t* __restrict__ out, int64_t nb) {
+    const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= nb) return;
+    const uint8_t* src = in + b * 34;
+    const float d8 = __half2float(*reinterpret_cast<const __half*>(src));
+    const int8_t* q8 = reinterpret_cast<const int8_t*>(src + 2);
+    float amax = 0.f, mx = 0.f;
+    for (int j = 0; j < 32; ++j) {
+        const float v = q8[j] * d8;
+        if (fabsf(v) > amax) { amax = fabsf(v); mx = v; }
+    }
+    const float d = mx / -8.f;
+    const float id = d != 0.f ? 1.f / d : 0.f;
+    uint8_t* dst = out + b * 18;
+    *reinterpret_cast<__half*>(dst) = __float2half(d);
+    for (int j = 0; j < 16; ++j) {
+        const int a = min(15, (int) (q8[j] * d8 * id + 8.5f));
+        const int c = min(15, (int) (q8[j + 16] * d8 * id + 8.5f));
+        dst[2 + j] = (uint8_t) (max(0, a) | (max(0, c) << 4));
+    }
+}
+
+void q8_0_to_q4_0_rows(const void* in, void* out, int64_t n_blocks, void* stream) {
+    k_q8_0_to_q4_0<<<(unsigned) ((n_blocks + 255) / 256), 256, 0, S(stream)>>>((const uint8_t*) in, (uint8_t*) out, n_blocks);
 }
 
 }  // namespace strata::kernels
