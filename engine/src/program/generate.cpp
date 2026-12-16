@@ -11435,8 +11435,18 @@ int main(int argc, char** argv) {
             const int ep_dev = o.ep_device;
             ep_cfg.cover = [&ep_cache, &ep_h_res1, &ep_hand, &ep_hand_cold, &ep_hand_next, &ep_d_res1, srcp, E1, ep_dev](
                                const std::vector<std::pair<int32_t, int32_t>>& need,
+                               const std::vector<std::pair<int32_t, int32_t>>& gained,
                                std::vector<std::pair<int32_t, int32_t>>& victims, std::string& e) -> bool {
                 const auto& ly = strata::kernels::cpu::expert_layout();
+                // pairs both cards hold again are hand-offs once more, and the first to give way (they are cold)
+                if (!gained.empty()) {
+                    std::vector<std::pair<int32_t, int32_t>> rest(ep_hand_cold.begin() + (std::ptrdiff_t) ep_hand_next, ep_hand_cold.end());
+                    ep_hand_cold.assign(gained.begin(), gained.end());
+                    ep_hand_cold.insert(ep_hand_cold.end(), rest.begin(), rest.end());
+                    ep_hand_next = 0;
+                    for (const auto& gp : gained) ep_hand[(size_t) gp.first * (size_t) E1 + (size_t) gp.second] = 1;
+                }
+                if (need.empty()) return true;
                 strata::core::OnDevice od(ep_dev);
                 cudaStream_t fs = nullptr;
                 if (cudaStreamCreateWithFlags(&fs, cudaStreamNonBlocking) != cudaSuccess) { (void) cudaGetLastError(); e = "stream"; return false; }

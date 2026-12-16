@@ -115,7 +115,9 @@ struct VerifyEp {
     /// Called between windows with the (layer, expert) pairs on neither card: loads them on card 1 in the slots of
     /// hand-off experts (card 0 still holds those), updates card 1's tables (h_res1 too) and returns the hand-offs it
     /// gave up in `victims`.  False: it could not cover them all (the window falls back to the doorbell graph).
+    /// `gained`: pairs both cards hold again (card 0 got them back); the callback makes them hand-offs (victims first).
     std::function<bool(const std::vector<std::pair<int32_t, int32_t>>& need,
+                       const std::vector<std::pair<int32_t, int32_t>>& gained,
                        std::vector<std::pair<int32_t, int32_t>>& victims, std::string& err)> cover;
 };
 
@@ -945,6 +947,7 @@ private:
     bool ep_check(std::string& err);
     void ep_cover();
     std::vector<uint8_t> ep_hand_h_;
+    std::vector<uint8_t> ep_miss_prev_;
     uint8_t* ep_inbox_ = nullptr;     // mapped: per ring, ids | w | xq | xs
     float* ep_ret_ = nullptr;         // mapped: per ring, n_tok x n_embd
     uint32_t* ep_flags_ = nullptr;    // mapped: per ring, flag_in at +0, flag_ret at +16 (words)

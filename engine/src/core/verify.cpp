@@ -8117,13 +8117,19 @@ bool Verifier::ep_launch(int T, int sel, bool use_ar, std::string& err) {
 void Verifier::ep_cover() {
     const int64_t ne = g_->n_expert;
     const int64_t le = le_ < 0 ? g_->n_layers : le_;
-    std::vector<std::pair<int32_t, int32_t>> need;
+    std::vector<std::pair<int32_t, int32_t>> need, gained;
+    if (ep_miss_prev_.size() != (size_t) (g_->n_layers * ne)) ep_miss_prev_.assign((size_t) (g_->n_layers * ne), 0);
     for (int64_t l = lb_; l < le; ++l)
         for (int64_t e = 0; e < ne; ++e) {
             const size_t i = (size_t) (l * ne + e);
-            if (h_res_[i] < 0 && ep_cfg_.h_res1 != nullptr && ep_cfg_.h_res1[i] < 0) need.emplace_back((int32_t) l, (int32_t) e);
+            const bool on1 = ep_cfg_.h_res1 != nullptr && ep_cfg_.h_res1[i] >= 0;
+            const bool miss = h_res_[i] < 0 && !on1;
+            // a prompt loan is back a window later: cover only what was missing at the window before too
+            if (miss && ep_miss_prev_[i]) need.emplace_back((int32_t) l, (int32_t) e);
+            ep_miss_prev_[i] = miss ? 1 : 0;
+            if (h_res_[i] >= 0 && on1 && i < ep_hand_h_.size() && !ep_hand_h_[i]) gained.emplace_back((int32_t) l, (int32_t) e);
         }
-    if (need.empty()) return;
+    if (need.empty() && gained.empty()) return;
     {
         OnDevice od(ep_cfg_.device);
         cudaStreamSynchronize(ep_s_);   // card 1's last window has ended (its tables are about to change)
@@ -8131,13 +8137,19 @@ void Verifier::ep_cover() {
     std::vector<std::pair<int32_t, int32_t>> victims;
     std::string e;
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = ep_cfg_.cover(need, victims, e);
-    const uint8_t zero = 0;
+    const bool ok = ep_cfg_.cover(need, gained, victims, e);
+    const uint8_t zero = 0, one = 1;
+    for (const auto& v : gained) {   // card 1 computes these in decode again
+        const size_t i = (size_t) v.first * (size_t) ne + (size_t) v.second;
+        ep_hand_h_[i] = 1;
+        if (ep_hand0_ != nullptr && cudaMemcpy(ep_hand0_ + i, &one, 1, cudaMemcpyHostToDevice) != cudaSuccess) (void) cudaGetLastError();
+    }
     for (const auto& v : victims) {
         const size_t i = (size_t) v.first * (size_t) ne + (size_t) v.second;
         if (i < ep_hand_h_.size()) ep_hand_h_[i] = 0;
         if (ep_hand0_ != nullptr && cudaMemcpy(ep_hand0_ + i, &zero, 1, cudaMemcpyHostToDevice) != cudaSuccess) (void) cudaGetLastError();
     }
+    if (need.empty()) return;   // only hand-offs came back: nothing to say
     std::fprintf(stderr, "strata verify: expert parallel: card %d took %zu of the %zu experts card 0 gave up, in place of %zu "
                          "hand-off experts (%.1f ms)%s%s\n", ep_cfg_.device, ok ? need.size() : victims.size(), need.size(),
                  victims.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
