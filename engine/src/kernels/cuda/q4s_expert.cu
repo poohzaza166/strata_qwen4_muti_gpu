@@ -1132,6 +1132,185 @@ k_q4s_tc(const unsigned long long* __restrict__ grp_ptr,
 #endif
 }
 
+
+// ---- qwen4-tp: prompt-path tiles of 128 rows x 64 entries (8 warps, 32 x 32 each), one FP16 MMA pass ----------------
+// The k_q4s_tc tiles (64 x 32, 4 warps, two barriers per 64-wide step around a 2 x 16 MMA block) ran at ~7.3 TFLOPS on
+// an RTX 3060, bound by the barriers and the per-tile weight decode, not by the MMAs.  Here each step's weights and
+// activations are loaded into registers during the previous step's MMAs, every decoded weight serves 64 entries, and a
+// warp issues 32 MMAs per barrier pair.  STRATA_Q4S_TC2=0 keeps k_q4s_tc.
+constexpr int kT2M = 128, kT2N = 64, kT2Ld = 72;
+constexpr int kT2Smem = kT2M * kT2Ld * 2 + kT2N * kT2Ld * 2 + 2048 + kT2M * 4 + kT2N * 4;
+
+__global__ void k_tc2_tiles(const int32_t* __restrict__ grp_start, int n_groups, int32_t* tile_g, int32_t* tile_j,
+                            int32_t* ntiles, int max_tiles) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int n = 0;
+    for (int g = 0; g < n_groups; ++g) {
+        const int c = grp_start[g + 1] - grp_start[g];
+        for (int j = 0; j * kT2N < c && n < max_tiles; ++j) { tile_g[n] = g; tile_j[n] = j; ++n; }
+    }
+    *ntiles = n;
+}
+
+template <int C, bool DN>
+__device__ __forceinline__ void tc2_body(const uint8_t* __restrict__ wbase, int row0, int rows, int K, int first, int nt,
+                                         const int32_t* __restrict__ ent_dst, const int32_t* __restrict__ ent_tok,
+                                         const __half* __restrict__ xh, const float* __restrict__ xs, float* __restrict__ out,
+                                         const uint32_t* __restrict__ e8p, const uint32_t* __restrict__ trit, uint8_t* smem) {
+    constexpr int SBB = sb_bytes(C);
+    constexpr float kHS = code_signed(C) ? 1.0f : 0.5f;
+    __half* Ws = reinterpret_cast<__half*>(smem);
+    __half* Xs = Ws + kT2M * kT2Ld;
+    uint32_t* s_tab = reinterpret_cast<uint32_t*>(Xs + kT2N * kT2Ld);
+    float* Seff = reinterpret_cast<float*>(s_tab + 512);
+    float* Sx = Seff + kT2M;
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int nsb = K >> 8, ngr = K >> 6, nsteps = K >> 6;
+    const int dr = tid >> 1, dh = tid & 1;
+    const int dgr = min(row0 + dr, rows - 1);
+    const uint8_t* drow = wbase + static_cast<size_t>(dgr) * static_cast<size_t>(nsb) * SBB;
+    const bool dok = row0 + dr < rows;
+    const int xj = tid >> 2, xp = tid & 3;
+    const int xrow = xj < nt ? (DN ? first + xj : ent_tok[first + xj]) : -1;
+    const int wm = warp & 3, wn = warp >> 2, gq = lane >> 2, tq = lane & 3;
+
+    if constexpr (C == 1 || C == 7) {
+        for (int i = tid; i < 512; i += 256) s_tab[i] = (C == 7) ? e8p[i] : trit[i];
+    }
+    __syncthreads();
+
+    float t[2][4][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) { t[a][b][0] = 0.f; t[a][b][1] = 0.f; t[a][b][2] = 0.f; t[a][b][3] = 0.f; }
+
+    uint32_t pw0[4], pw1[4];
+    uint32_t pD = 0, pS = 0;
+    uint4 px0 = make_uint4(0, 0, 0, 0), px1 = make_uint4(0, 0, 0, 0);
+    float psx = 0.f;
+    auto prefetch = [&](int st) {
+        const int sb = st >> 2, g = st & 3;
+        const uint8_t* blk = drow + static_cast<size_t>(sb) * SBB;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) unpack8<C>(blk, g * 8 + dh * 4 + c, s_tab, pw0[c], pw1[c]);
+        pD = ld16_u(blk);
+        pS = blk[2 + g];
+        if (xrow >= 0) {
+            const __half* src = xh + static_cast<size_t>(xrow) * static_cast<size_t>(K) + static_cast<size_t>(st) * 64 + xp * 16;
+            px0 = *reinterpret_cast<const uint4*>(src);
+            px1 = *reinterpret_cast<const uint4*>(src + 8);
+            psx = (xp == 0) ? xs[static_cast<size_t>(xrow) * static_cast<size_t>(ngr) + st] : 0.f;
+        }
+    };
+    prefetch(0);
+#pragma unroll 1
+    for (int st = 0; st < nsteps; ++st) {
+        uint4* wd = reinterpret_cast<uint4*>(Ws + dr * kT2Ld + dh * 32);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) wd[c] = decode8_int_h<C>(pw0[c], pw1[c]);
+        if (dh == 0) Seff[dr] = dok ? __half2float(__ushort_as_half(static_cast<unsigned short>(pD))) * div255(pS) * kHS : 0.f;
+        *reinterpret_cast<uint4*>(Xs + xj * kT2Ld + xp * 16) = px0;
+        *reinterpret_cast<uint4*>(Xs + xj * kT2Ld + xp * 16 + 8) = px1;
+        if (xp == 0) Sx[xj] = psx;
+        __syncthreads();
+        if (st + 1 < nsteps) prefetch(st + 1);
+        float c[2][4][4];
+#pragma unroll
+        for (int a = 0; a < 2; ++a)
+#pragma unroll
+            for (int b = 0; b < 4; ++b) { c[a][b][0] = 0.f; c[a][b][1] = 0.f; c[a][b][2] = 0.f; c[a][b][3] = 0.f; }
+#pragma unroll
+        for (int k16 = 0; k16 < 4; ++k16) {
+            uint32_t a[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+                ldsm_x4(a[mt][0], a[mt][1], a[mt][2], a[mt][3],
+                        Ws + (wm * 32 + mt * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * kT2Ld + k16 * 16 + (lane >> 4) * 8);
+            uint32_t b[4][2];
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                uint32_t r0, r1, r2, r3;
+                ldsm_x4(r0, r1, r2, r3,
+                        Xs + (wn * 32 + hf * 16 + ((lane >> 4) & 1) * 8 + (lane & 7)) * kT2Ld + k16 * 16 + ((lane >> 3) & 1) * 8);
+                b[hf * 2][0] = r0; b[hf * 2][1] = r1; b[hf * 2 + 1][0] = r2; b[hf * 2 + 1][1] = r3;
+            }
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int nt8 = 0; nt8 < 4; ++nt8)
+                    mma16816(c[mt][nt8][0], c[mt][nt8][1], c[mt][nt8][2], c[mt][nt8][3],
+                             a[mt][0], a[mt][1], a[mt][2], a[mt][3], b[nt8][0], b[nt8][1]);
+        }
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int rA = wm * 32 + mt * 16 + gq;
+            const float eA = Seff[rA], eB = Seff[rA + 8];
+#pragma unroll
+            for (int nt8 = 0; nt8 < 4; ++nt8) {
+                const int e0 = wn * 32 + nt8 * 8 + 2 * tq;
+                const float s0 = Sx[e0], s1 = Sx[e0 + 1];
+                t[mt][nt8][0] += (eA * s0) * c[mt][nt8][0];
+                t[mt][nt8][1] += (eA * s1) * c[mt][nt8][1];
+                t[mt][nt8][2] += (eB * s0) * c[mt][nt8][2];
+                t[mt][nt8][3] += (eB * s1) * c[mt][nt8][3];
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt8 = 0; nt8 < 4; ++nt8)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = row0 + wm * 32 + mt * 16 + gq + ((i & 2) ? 8 : 0);
+                const int j = wn * 32 + nt8 * 8 + 2 * tq + (i & 1);
+                if (j < nt && r < rows) {
+                    const int e = first + j;
+                    const size_t dst_row = DN ? static_cast<size_t>(ent_dst ? ent_dst[e] : e) : static_cast<size_t>(e);
+                    out[dst_row * static_cast<size_t>(rows) + r] = t[mt][nt8][i];
+                }
+            }
+}
+
+template <bool DN>
+__global__ void __launch_bounds__(256, 2)
+k_q4s_tc2(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+          const int32_t* __restrict__ tile_g, const int32_t* __restrict__ tile_j, const int32_t* __restrict__ ntiles,
+          const int32_t* __restrict__ ent_dst, const int32_t* __restrict__ ent_tok,
+          const __half* __restrict__ xh, const float* __restrict__ xs, float* __restrict__ out, int rows, int K,
+          const uint32_t* __restrict__ e8p, const uint32_t* __restrict__ trit) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return;
+#else
+    __shared__ __align__(16) uint8_t smem[kT2Smem];
+    const int tile = static_cast<int>(blockIdx.y);
+    if (tile >= ntiles[0]) return;
+    const int g = tile_g[tile];
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+    if (!blob) return;
+    const int first = grp_start[g] + tile_j[tile] * kT2N;
+    const int nt = min(kT2N, grp_start[g + 1] - first);
+    if (nt <= 0) return;
+    const Q4sBlobHeader* hdr = reinterpret_cast<const Q4sBlobHeader*>(blob);
+    const int code = DN ? static_cast<int>(hdr->dn_code) : static_cast<int>(hdr->gu_code);
+    const uint8_t* wbase = blob + kQ4sHeaderBytes + (DN ? hdr->dn_off : hdr->gu_off);
+    const int row0 = static_cast<int>(blockIdx.x) * kT2M;
+    switch (code) {
+    case 1: tc2_body<1, DN>(wbase, row0, rows, K, first, nt, ent_dst, ent_tok, xh, xs, out, e8p, trit, smem); break;
+    case 2: tc2_body<2, DN>(wbase, row0, rows, K, first, nt, ent_dst, ent_tok, xh, xs, out, e8p, trit, smem); break;
+    case 3: tc2_body<3, DN>(wbase, row0, rows, K, first, nt, ent_dst, ent_tok, xh, xs, out, e8p, trit, smem); break;
+    case 4: tc2_body<4, DN>(wbase, row0, rows, K, first, nt, ent_dst, ent_tok, xh, xs, out, e8p, trit, smem); break;
+    case 5: tc2_body<5, DN>(wbase, row0, rows, K, first, nt, ent_dst, ent_tok, xh, xs, out, e8p, trit, smem); break;
+    case 6: tc2_body<6, DN>(wbase, row0, rows, K, first, nt, ent_dst, ent_tok, xh, xs, out, e8p, trit, smem); break;
+    case 7: tc2_body<7, DN>(wbase, row0, rows, K, first, nt, ent_dst, ent_tok, xh, xs, out, e8p, trit, smem); break;
+    case 8: tc2_body<8, DN>(wbase, row0, rows, K, first, nt, ent_dst, ent_tok, xh, xs, out, e8p, trit, smem); break;
+    default: break;
+    }
+#endif
+}
+
 #endif  // !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 
 // -----------------------------------------------------------------------------
@@ -1336,6 +1515,11 @@ struct Q4sPrefillWork {
 Q4sPrefillWork g_pf_work[kMaxDevices];
 
 // qwen4-tp: STRATA_Q4S_TC_LO=1 keeps the exact two-pass (hi + lo) prompt MMA; the default runs the hi half only
+bool q4s_tc2_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4S_TC2"); return !(v != nullptr && v[0] == '0'); }();
+    return on;
+}
+
 bool q4s_tc_lo() {
     static const bool on = [] { const char* v = std::getenv("STRATA_Q4S_TC_LO"); return v != nullptr && v[0] == '1'; }();
     return on;
@@ -1620,6 +1804,13 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
             grp_ptr, grp_start, n_groups, n_entries, /*is_dn=*/0, /*by_code=*/1,
             max_tiles_s, w.tile_g, w.tile_j, w.code_ntiles, w.ent_grp);
         const int max_tiles_tc = n_entries / kTcN + n_groups + 1;
+        const int max_t2 = n_entries / kT2N + n_groups + 1;
+        if (q4s_tc2_on() && cc >= 80 && max_t2 <= max_tiles_s) {   // every code: the masks only say which codes are present
+            k_tc2_tiles<<<1, 32, 0, s>>>(grp_start, n_groups, w.tile_g, w.tile_j, w.code_ntiles, max_t2);
+            k_q4s_tc2<false><<<dim3((2 * n_ff + kT2M - 1) / kT2M, max_t2), 256, 0, s>>>(
+                grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles, ent_dst, ent_tok, w.xh_gu, w.xs_gu, gu_scratch,
+                2 * n_ff, n_embd, e8p, trit);
+        } else {
         if (gm & (1u << 1)) launch_tc_code<1, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
         if (gm & (1u << 3)) launch_tc_code<3, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
         if (gm & (1u << 4)) launch_tc_code<4, false>(w, cc, grp_ptr, grp_start, max_tiles_s, max_tiles_tc, ent_dst, ent_tok, w.xh_gu, w.xl_gu, w.xs_gu, gu_scratch, 2 * n_ff, n_embd, e8p, trit, s);
@@ -1632,6 +1823,7 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
             k_q4s_scalar_tile<false><<<grid, 128, 0, s>>>(
                 grp_ptr, grp_start, w.tile_g + 2 * max_tiles_s, w.tile_j + 2 * max_tiles_s, w.code_ntiles + 2,
                 ent_dst, ent_tok, xr_f32, gu_scratch, 2 * n_ff, n_embd, e8p, trit);
+        }
         }
 #endif
     }
@@ -1655,6 +1847,13 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
         const size_t ng = dn_elems / 64;
         k_q4s_split_act<<<static_cast<unsigned>((ng + 7) / 8), 256, 0, s>>>(
             act_scratch, ng, w.xh_dn, w.xl_dn, w.xs_dn);
+        const int max_t2 = n_entries / kT2N + n_groups + 1;
+        if (q4s_tc2_on() && cc >= 80 && max_t2 <= max_tiles_s) {
+            k_tc2_tiles<<<1, 32, 0, s>>>(grp_start, n_groups, w.tile_g, w.tile_j, w.code_ntiles, max_t2);
+            k_q4s_tc2<true><<<dim3((n_embd + kT2M - 1) / kT2M, max_t2), 256, 0, s>>>(
+                grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles, ent_dst, ent_tok, w.xh_dn, w.xs_dn, out_f32,
+                n_embd, n_ff, e8p, trit);
+        } else {
         k_q4s_build_tiles<<<1, 256, 0, s>>>(
             grp_ptr, grp_start, n_groups, n_entries, /*is_dn=*/1, /*by_code=*/1,
             max_tiles_s, w.tile_g, w.tile_j, w.code_ntiles, nullptr);
@@ -1671,6 +1870,7 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
             k_q4s_scalar_tile<true><<<grid, 128, 0, s>>>(
                 grp_ptr, grp_start, w.tile_g + 2 * max_tiles_s, w.tile_j + 2 * max_tiles_s, w.code_ntiles + 2,
                 ent_dst, ent_tok, act_scratch, out_f32, n_embd, n_ff, e8p, trit);
+        }
         }
 #endif
     }
