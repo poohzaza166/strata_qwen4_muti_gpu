@@ -11335,7 +11335,9 @@ int main(int argc, char** argv) {
         int64_t max_rank = 0;
         for (int64_t l = 0; l < L; ++l) max_rank = std::max<int64_t>(max_rank, (int64_t) ranked[(size_t) l].size());
         bool full = false;
-        for (int64_t r = 0; r < max_rank && !full && share > 0.0; ++r) {
+        const char* vk = std::getenv("STRATA_EP_RANKS");   // hand-offs come from the top ranks of each layer only
+        const int64_t rank_cap = vk != nullptr ? std::max(0, std::atoi(vk)) : 160;
+        for (int64_t r = 0; r < std::min(max_rank, rank_cap) && !full && share > 0.0; ++r) {
             if ((int64_t) std::floor((r + 1) * share) == (int64_t) std::floor(r * share)) continue;   // this rank stays on card 0
             for (int64_t l = 0; l < L; ++l) {
                 if (r >= (int64_t) ranked[(size_t) l].size()) continue;

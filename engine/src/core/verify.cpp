@@ -8119,6 +8119,7 @@ void Verifier::ep_cover() {
     const int64_t le = le_ < 0 ? g_->n_layers : le_;
     std::vector<std::pair<int32_t, int32_t>> need, gained;
     if (ep_miss_prev_.size() != (size_t) (g_->n_layers * ne)) ep_miss_prev_.assign((size_t) (g_->n_layers * ne), 0);
+    if (ep_taken_.size() != (size_t) (g_->n_layers * ne)) ep_taken_.assign((size_t) (g_->n_layers * ne), 0);
     for (int64_t l = lb_; l < le; ++l)
         for (int64_t e = 0; e < ne; ++e) {
             const size_t i = (size_t) (l * ne + e);
@@ -8127,7 +8128,7 @@ void Verifier::ep_cover() {
             // a prompt loan is back a window later: cover only what was missing at the window before too
             if (miss && ep_miss_prev_[i]) need.emplace_back((int32_t) l, (int32_t) e);
             ep_miss_prev_[i] = miss ? 1 : 0;
-            if (h_res_[i] >= 0 && on1 && i < ep_hand_h_.size() && !ep_hand_h_[i]) gained.emplace_back((int32_t) l, (int32_t) e);
+            if (ep_taken_[i] && h_res_[i] >= 0 && on1 && i < ep_hand_h_.size() && !ep_hand_h_[i]) gained.emplace_back((int32_t) l, (int32_t) e);
         }
     if (need.empty() && gained.empty()) return;
     {
@@ -8142,12 +8143,17 @@ void Verifier::ep_cover() {
     for (const auto& v : gained) {   // card 1 computes these in decode again
         const size_t i = (size_t) v.first * (size_t) ne + (size_t) v.second;
         ep_hand_h_[i] = 1;
+        ep_taken_[i] = 0;
         if (ep_hand0_ != nullptr && cudaMemcpy(ep_hand0_ + i, &one, 1, cudaMemcpyHostToDevice) != cudaSuccess) (void) cudaGetLastError();
     }
     for (const auto& v : victims) {
         const size_t i = (size_t) v.first * (size_t) ne + (size_t) v.second;
         if (i < ep_hand_h_.size()) ep_hand_h_[i] = 0;
         if (ep_hand0_ != nullptr && cudaMemcpy(ep_hand0_ + i, &zero, 1, cudaMemcpyHostToDevice) != cudaSuccess) (void) cudaGetLastError();
+    }
+    for (const auto& v : need) {
+        const size_t i = (size_t) v.first * (size_t) ne + (size_t) v.second;
+        if (ep_cfg_.h_res1 != nullptr && ep_cfg_.h_res1[i] >= 0) ep_taken_[i] = 1;
     }
     if (need.empty()) return;   // only hand-offs came back: nothing to say
     std::fprintf(stderr, "strata verify: expert parallel: card %d took %zu of the %zu experts card 0 gave up, in place of %zu "

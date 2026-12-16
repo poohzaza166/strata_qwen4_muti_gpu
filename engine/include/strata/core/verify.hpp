@@ -948,6 +948,7 @@ private:
     void ep_cover();
     std::vector<uint8_t> ep_hand_h_;
     std::vector<uint8_t> ep_miss_prev_;
+    std::vector<uint8_t> ep_taken_;   // pairs card 1 took because card 0 lacked them (they may become hand-offs again)
     uint8_t* ep_inbox_ = nullptr;     // mapped: per ring, ids | w | xq | xs
     float* ep_ret_ = nullptr;         // mapped: per ring, n_tok x n_embd
     uint32_t* ep_flags_ = nullptr;    // mapped: per ring, flag_in at +0, flag_ret at +16 (words)
