@@ -858,7 +858,8 @@ k_q4s_tc(const unsigned long long* __restrict__ grp_ptr,
          int rows,
          int K,
          const uint32_t* __restrict__ e8p,
-         const uint32_t* __restrict__ trit) {
+         const uint32_t* __restrict__ trit,
+         int use_lo) {   // qwen4-tp: 0 skips the activations low FP16 half (one MMA pass, ~2^-11 relative)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     return;
 #else
@@ -1054,21 +1055,25 @@ k_q4s_tc(const unsigned long long* __restrict__ grp_ptr,
                     uint32_t bh0, bh1, bh2, bh3, bl0, bl1, bl2, bl3;
                     const int off0 = (((lane >> 4) & 1) * 8 + (lane & 7)) * kTcLd + k16 * 16 + ((lane >> 3) & 1) * 8;
                     ldsm_x4(bh0, bh1, bh2, bh3, Xh + off0);
-                    ldsm_x4(bl0, bl1, bl2, bl3, Xl + off0);
                     mma16816(c00, c01, c02, c03, a0, a1, a2, a3, bh0, bh1);
                     mma16816(c10, c11, c12, c13, a0, a1, a2, a3, bh2, bh3);
-                    mma16816(c00, c01, c02, c03, a0, a1, a2, a3, bl0, bl1);
-                    mma16816(c10, c11, c12, c13, a0, a1, a2, a3, bl2, bl3);
+                    if (use_lo) {
+                        ldsm_x4(bl0, bl1, bl2, bl3, Xl + off0);
+                        mma16816(c00, c01, c02, c03, a0, a1, a2, a3, bl0, bl1);
+                        mma16816(c10, c11, c12, c13, a0, a1, a2, a3, bl2, bl3);
+                    }
                 }
                 if (16 < nt) {
                     uint32_t bh0, bh1, bh2, bh3, bl0, bl1, bl2, bl3;
                     const int off1 = (16 + ((lane >> 4) & 1) * 8 + (lane & 7)) * kTcLd + k16 * 16 + ((lane >> 3) & 1) * 8;
                     ldsm_x4(bh0, bh1, bh2, bh3, Xh + off1);
-                    ldsm_x4(bl0, bl1, bl2, bl3, Xl + off1);
                     mma16816(c20, c21, c22, c23, a0, a1, a2, a3, bh0, bh1);
                     mma16816(c30, c31, c32, c33, a0, a1, a2, a3, bh2, bh3);
-                    mma16816(c20, c21, c22, c23, a0, a1, a2, a3, bl0, bl1);
-                    mma16816(c30, c31, c32, c33, a0, a1, a2, a3, bl2, bl3);
+                    if (use_lo) {
+                        ldsm_x4(bl0, bl1, bl2, bl3, Xl + off1);
+                        mma16816(c20, c21, c22, c23, a0, a1, a2, a3, bl0, bl1);
+                        mma16816(c30, c31, c32, c33, a0, a1, a2, a3, bl2, bl3);
+                    }
                 }
             }
 #endif
@@ -1330,6 +1335,12 @@ struct Q4sPrefillWork {
 
 Q4sPrefillWork g_pf_work[kMaxDevices];
 
+// qwen4-tp: STRATA_Q4S_TC_LO=1 keeps the exact two-pass (hi + lo) prompt MMA; the default runs the hi half only
+bool q4s_tc_lo() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4S_TC_LO"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 template <int C, bool DN>
 void launch_tc_code(Q4sPrefillWork& w, int cc,
@@ -1352,7 +1363,7 @@ void launch_tc_code(Q4sPrefillWork& w, int cc,
     kern<<<grid, 128, smem, s>>>(
         grp_ptr, grp_start,
         w.tile_g + C * tile_stride, w.tile_j + C * tile_stride, w.code_ntiles + C,
-        ent_dst, ent_tok, xh, xl, xs, out, rows, K, e8p, trit);
+        ent_dst, ent_tok, xh, xl, xs, out, rows, K, e8p, trit, q4s_tc_lo() ? 1 : 0);
 }
 #endif
 
