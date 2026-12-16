@@ -111,6 +111,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/q4s_expert.cu)
     if(NOT STRATA_ENABLE_HIP)   # qwen4-tp: two-card expert parallelism over mapped host memory
       target_sources(strata_kernels PRIVATE src/kernels/cuda/ep_kernels.cu)
+      target_sources(strata_kernels PRIVATE src/kernels/cuda/qsa_tile_attn.cu)
     endif()
   endif()
   if(STRATA_ENABLE_HIP)

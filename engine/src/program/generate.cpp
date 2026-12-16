@@ -51,6 +51,7 @@
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
+#include "strata/kernels/qsa_tile_attn.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/lookup_default.hpp"
@@ -11268,6 +11269,7 @@ int main(int argc, char** argv) {
     // rank, hottest first) so it computes about that share of a decode window's routed rows at the same time as this
     // card computes the rest; (3) as many of this card's coldest as still fit, so a long context's K/V can take their
     // slots here without leaving an expert on neither card.  This card's cache is unchanged (the prompt path is too).
+    strata::kernels::qsa_tile_set_max_cells(o.max_context);   // qwen4-tp: the tiled prompt attention needs <= 262144
     strata::core::ExpertCache* ep_cache = nullptr;
     std::vector<int32_t> ep_h_res1;
     std::vector<uint8_t> ep_hand;

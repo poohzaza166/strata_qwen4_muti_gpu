@@ -1,4 +1,5 @@
 // src/kernels/cuda/qsa_prompt_attn.cu - see include/strata/kernels/qsa_prompt_attn.hpp.
+#include "strata/kernels/qsa_tile_attn.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
@@ -3715,6 +3716,12 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (qsa_tile_attn_on() && s.head_dim == 256 &&   // qwen4-tp: tiles of 8 consecutive queries (qsa_tile_attn.cu)
+        qsa_tile_attn_batch(q, pools, ids, steps, cap, kStepCount, kStepWidth, (int) s.n_head, (int) s.n_head_kv,
+                            (int) s.page_size, -1, attn, n_q, stream) == 1)
+        return true;
+#endif
     bool volta = false, turing = false, t75 = false;   // per call, from the CURRENT device (a layer split can mix Turing with newer cards)
     {   // sm_75 or newer: the MMA above compiles for both.  sm_80+ runs the cp.async kernel (launch_i8); Turing has
         // no cp.async, so it runs the v1 kernel (launch<1>, same accuracy, another summation order).  An older card
