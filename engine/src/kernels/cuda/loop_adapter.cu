@@ -11,7 +11,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cctype>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -327,6 +331,43 @@ int current_dev() {
 }
 
 LoopAdapterStore& current_store() { return g_stores[current_dev()]; }
+
+// ---- plain PEFT LoRA (--lora NAME=PATH, loop_adapter.hpp) ----
+struct PlainSlot {
+    size_t a = 0, b = 0;   // float offsets of A [rank, in] and B_eff [out, rank] in the arena
+    int in = 0, out = 0;   // 0: no adapter has this (layer, target)
+};
+
+struct PlainAdapter {
+    std::string name, file, config;
+    long long stamp = -1, size = -1;   // the file's write time and size when it was read
+    uint64_t key = 0;
+    float* image = nullptr;            // pinned host copy of the arena holding this adapter's pairs
+};
+
+struct PlainState {
+    bool ready = false;
+    int device = -1;
+    int rank = 0;                      // the arena's: the largest adapter rank
+    size_t floats = 0;
+    float* arena = nullptr;
+    cudaStream_t copy = nullptr;
+    std::vector<PlainSlot> slots;      // [n_layers * kCount]
+    std::vector<LoopLoraPair> pairs;   // the arena's pairs, same index
+    std::vector<PlainAdapter> adapters;
+    int active = -1;                   // the adapter in the arena, -1: none (all zero)
+    uint64_t active_key = 0;
+    int64_t n_layers = 0, qsa_interval = 4, k_heads = 1, v_heads = 1, value_dim = 0, conv_channels = 0;
+    int64_t want_in[(int) LoopTarget::kCount] = {}, want_out[(int) LoopTarget::kCount] = {};
+};
+
+PlainState g_plain;
+
+const LoopLoraPair* plain_pair(int64_t layer, LoopTarget target) {
+    if (!g_plain.ready || layer < 0 || layer >= g_plain.n_layers || current_dev() != g_plain.device) return nullptr;
+    const LoopLoraPair& p = g_plain.pairs[(size_t) layer * (size_t) LoopTarget::kCount + (size_t) target];
+    return p.valid() ? &p : nullptr;
+}
 
 // ================================ CUDA KERNELS ================================
 
@@ -1073,7 +1114,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
 const LoopAdapter& loop_adapter() { return g_pub; }
 
 const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target) const {
-    if (!loaded()) return nullptr;
+    if (!loaded()) return pass == 0 ? plain_pair(layer, target) : nullptr;   // --lora: pass 0 is the only pass
     const LoopAdapterStore& st = current_store();
     if (!st.ready) return nullptr;
     const int ti = (int) target;
@@ -1094,6 +1135,7 @@ const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target
 }
 
 void loop_adapter_free() {
+    g_plain.ready = false;
     for (int d = 0; d < kMaxDevices; ++d) g_stores[d].reset();
     g_pub = LoopAdapter{};
 }
@@ -1719,6 +1761,328 @@ void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out
     loop_cd_hidden_per_tok_kernel<<<dim3((unsigned) la.hc, (unsigned) n_tok), 256, 0,
                                     static_cast<cudaStream_t>(stream)>>>(m_cur, m_ref, R_out, omega_per_tok,
                                                                          (int) la.n_embd, (int) la.hc);
+}
+
+
+// ================================ PLAIN LORA (--lora NAME=PATH) ================================
+namespace {
+
+// one LoRA pair as read from a PEFT file, in the engine's row order, B scaled by alpha / r
+struct PlainHostPair {
+    int rank = 0, in = 0, out = 0;
+    std::vector<float> a;   // [rank, in]
+    std::vector<float> b;   // [out, rank]
+};
+
+// The GGUF's GDN value heads are tiled (head j reads key head j % HK), the HF checkpoint's grouped (j / (HV / HK)):
+// the HF value head behind the engine's head j.
+int64_t hf_v_head(int64_t j, int64_t hk, int64_t hv) { return (j % hk) * (hv / hk) + j / hk; }
+
+bool plain_target(const std::string& module, LoopTarget& t) {
+    // ponytail: the router and the shared expert have hooks too, but nothing checks them against the trainer yet
+    static const LoopTarget supported[] = {LoopTarget::kGdnQkv, LoopTarget::kGdnZ, LoopTarget::kGdnOut, LoopTarget::kQsaQ,
+                                           LoopTarget::kQsaK, LoopTarget::kQsaV, LoopTarget::kQsaO};
+    for (LoopTarget s : supported)
+        if (module == target_suffix(s)) { t = s; return true; }
+    return false;
+}
+
+bool plain_stat(const std::string& file, long long& stamp, long long& size, std::string& err) {
+    std::error_code ec;
+    const auto wt = std::filesystem::last_write_time(file, ec);
+    if (!ec) size = (long long) std::filesystem::file_size(file, ec);
+    if (ec) { err = "lora: cannot read " + file + ": " + ec.message(); return false; }
+    stamp = (long long) wt.time_since_epoch().count();
+    return true;
+}
+
+uint64_t plain_key(const PlainAdapter& ad) {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](const void* p, size_t n) {
+        const unsigned char* c = static_cast<const unsigned char*>(p);
+        for (size_t i = 0; i < n; ++i) { h ^= c[i]; h *= 1099511628211ull; }
+    };
+    mix(ad.name.data(), ad.name.size());
+    mix(&ad.stamp, sizeof ad.stamp);
+    mix(&ad.size, sizeof ad.size);
+    return h < 2 ? h + 2 : h;
+}
+
+// one PEFT adapter: pairs keyed by layer * kCount + target
+bool plain_read(const PlainState& ps, const PlainAdapter& ad, std::map<size_t, PlainHostPair>& out, std::string& err) {
+    const std::string who = "lora " + ad.name + ": ";
+    std::ifstream cf(ad.config);
+    if (!cf) { err = who + "cannot open " + ad.config; return false; }
+    const std::string text((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+    JsonVal cfg;
+    if (!parse_json(text, cfg) || cfg.type != JsonVal::kObj) { err = who + ad.config + " is not a JSON object"; return false; }
+    auto num = [&](const char* k) {
+        const auto it = cfg.obj.find(k);
+        return it != cfg.obj.end() && it->second.type == JsonVal::kNum ? it->second.num : 0.0;
+    };
+    auto flag = [&](const char* k) {
+        const auto it = cfg.obj.find(k);
+        return it != cfg.obj.end() && it->second.type == JsonVal::kBool && it->second.b;
+    };
+    auto filled = [&](const char* k) {
+        const auto it = cfg.obj.find(k);
+        return it != cfg.obj.end() && it->second.type == JsonVal::kObj && !it->second.obj.empty();
+    };
+    const double r = num("r"), alpha = num("lora_alpha");
+    if (r <= 0.0 || alpha == 0.0) { err = who + ad.config + " has no r / lora_alpha"; return false; }
+    if (flag("use_dora") || filled("rank_pattern") || filled("alpha_pattern")) {
+        err = who + "DoRA, rank_pattern and alpha_pattern are not supported";
+        return false;
+    }
+    const float scale = (float) (flag("use_rslora") ? alpha / std::sqrt(r) : alpha / r);
+    std::map<std::string, HostTensor> T;
+    if (!load_safetensors_cpu(ad.file, T, err)) return false;
+    const std::string sa = ".lora_A.weight", sb = ".lora_B.weight";
+    std::map<size_t, const HostTensor*> ta, tb;
+    for (const auto& kv : T) {
+        const std::string& n = kv.first;
+        const size_t at = n.find(".layers.");
+        const bool is_a = n.size() > sa.size() && n.compare(n.size() - sa.size(), sa.size(), sa) == 0;
+        const bool is_b = n.size() > sb.size() && n.compare(n.size() - sb.size(), sb.size(), sb) == 0;
+        if (at == std::string::npos || (!is_a && !is_b)) { err = who + "unsupported tensor " + n; return false; }
+        const char* p = n.c_str() + at + 8;
+        char* e = nullptr;
+        const long layer = std::strtol(p, &e, 10);
+        if (e == p || *e != '.') { err = who + "unsupported tensor " + n; return false; }
+        const size_t m0 = (size_t) (e + 1 - n.c_str());
+        const size_t m1 = n.size() - sa.size();
+        const std::string module = m1 > m0 ? n.substr(m0, m1 - m0) : std::string();
+        LoopTarget t = LoopTarget::kCount;
+        if (!plain_target(module, t)) {
+            err = who + "target " + module + " is not supported (in_proj_qkv, in_proj_z, out_proj, q_proj, k_proj, v_proj, o_proj are)";
+            return false;
+        }
+        const bool qsa_layer = layer % ps.qsa_interval == ps.qsa_interval - 1;
+        const bool qsa_target = (int) t >= (int) LoopTarget::kQsaQ && (int) t <= (int) LoopTarget::kQsaO;
+        if (layer < 0 || layer >= ps.n_layers || qsa_layer != qsa_target) { err = who + n + " names no such layer"; return false; }
+        const size_t idx = (size_t) layer * (size_t) LoopTarget::kCount + (size_t) t;
+        if (is_a) ta[idx] = &kv.second;
+        else tb[idx] = &kv.second;
+    }
+    if (ta.empty() || ta.size() != tb.size()) { err = who + "no LoRA pairs, or an A without its B"; return false; }
+    const int64_t hk = ps.k_heads, hv = ps.v_heads, dv = ps.value_dim / ps.v_heads, qk = ps.conv_channels - ps.value_dim;
+    for (const auto& kv : ta) {
+        const auto itb = tb.find(kv.first);
+        if (itb == tb.end()) { err = who + "an A without its B"; return false; }
+        const HostTensor& A = *kv.second;
+        const HostTensor& B = *itb->second;
+        const int t = (int) (kv.first % (size_t) LoopTarget::kCount);
+        if (A.shape.size() != 2 || B.shape.size() != 2 || A.shape[0] != B.shape[1] || A.shape[0] < 1 ||
+            A.shape[0] > kMaxRank || A.shape[1] != ps.want_in[t] || B.shape[0] != ps.want_out[t]) {
+            err = who + "pair " + std::to_string(kv.first / (size_t) LoopTarget::kCount) + "." +
+                  target_suffix((LoopTarget) t) + " has the wrong shape for this model";
+            return false;
+        }
+        PlainHostPair& hp = out[kv.first];
+        hp.rank = (int) A.shape[0];
+        hp.in = (int) A.shape[1];
+        hp.out = (int) B.shape[0];
+        hp.a.resize((size_t) hp.rank * (size_t) hp.in);
+        hp.b.resize((size_t) hp.out * (size_t) hp.rank);
+        for (int r = 0; r < hp.rank; ++r)
+            for (int c = 0; c < hp.in; ++c) {
+                const int64_t src = t == (int) LoopTarget::kGdnOut ? hf_v_head(c / dv, hk, hv) * dv + c % dv : c;
+                hp.a[(size_t) r * hp.in + c] = A.data[(size_t) r * hp.in + (size_t) src];
+            }
+        for (int o = 0; o < hp.out; ++o) {
+            int64_t src = o;
+            if (t == (int) LoopTarget::kGdnQkv && o >= qk) src = qk + hf_v_head((o - qk) / dv, hk, hv) * dv + (o - qk) % dv;
+            if (t == (int) LoopTarget::kGdnZ) src = hf_v_head(o / dv, hk, hv) * dv + o % dv;
+            for (int r = 0; r < hp.rank; ++r)
+                hp.b[(size_t) o * hp.rank + r] = B.data[(size_t) src * hp.rank + (size_t) r] * scale;
+        }
+    }
+    return true;
+}
+
+// `pairs` into `image` in the arena's layout, zero everywhere else.  Checked first: a refusal leaves the image as it was.
+bool plain_pack(const PlainState& ps, const std::map<size_t, PlainHostPair>& pairs, float* image, std::string& err) {
+    for (const auto& kv : pairs) {
+        const PlainSlot& s = ps.slots[kv.first];
+        if (s.in == 0 || kv.second.rank > ps.rank) {
+            err = "lora: the file now has a target or a rank the engine was not started with (restart it to load them)";
+            return false;
+        }
+    }
+    std::memset(image, 0, ps.floats * sizeof(float));
+    for (const auto& kv : pairs) {
+        const PlainHostPair& hp = kv.second;
+        const PlainSlot& s = ps.slots[kv.first];
+        std::memcpy(image + s.a, hp.a.data(), hp.a.size() * sizeof(float));   // rows past the adapter's rank stay zero
+        for (int o = 0; o < hp.out; ++o)
+            std::memcpy(image + s.b + (size_t) o * ps.rank, hp.b.data() + (size_t) o * hp.rank, (size_t) hp.rank * sizeof(float));
+    }
+    return true;
+}
+
+int plain_find(const std::string& name) {
+    for (size_t i = 0; i < g_plain.adapters.size(); ++i)
+        if (g_plain.adapters[i].name == name) return (int) i;
+    return -1;
+}
+
+}  // namespace
+
+bool lora_load_all(const std::vector<std::string>& specs, const LoraGeometry& g, std::string& summary, std::string& err) {
+    PlainState& ps = g_plain;
+    if (ps.ready) { err = "lora: already loaded"; return false; }
+    if (g.k_heads <= 0 || g.v_heads % g.k_heads != 0 || g.value_dim % g.v_heads != 0) { err = "lora: unexpected GDN head counts"; return false; }
+    ps.n_layers = g.n_layers;
+    ps.qsa_interval = g.qsa_interval;
+    ps.k_heads = g.k_heads;
+    ps.v_heads = g.v_heads;
+    ps.value_dim = g.value_dim;
+    ps.conv_channels = g.conv_channels;
+    const int64_t q_out = 2 * g.n_head * g.head_dim, kv_out = g.n_head_kv * g.head_dim, attn = g.n_head * g.head_dim;
+    const struct { LoopTarget t; int64_t in, out; } dims[] = {
+        {LoopTarget::kGdnQkv, g.n_embd, g.conv_channels}, {LoopTarget::kGdnZ, g.n_embd, g.value_dim},
+        {LoopTarget::kGdnOut, g.value_dim, g.n_embd},     {LoopTarget::kQsaQ, g.n_embd, q_out},
+        {LoopTarget::kQsaK, g.n_embd, kv_out},            {LoopTarget::kQsaV, g.n_embd, kv_out},
+        {LoopTarget::kQsaO, attn, g.n_embd}};
+    for (const auto& d : dims) {
+        ps.want_in[(int) d.t] = d.in;
+        ps.want_out[(int) d.t] = d.out;
+    }
+    std::vector<std::map<size_t, PlainHostPair>> read(specs.size());
+    for (size_t i = 0; i < specs.size(); ++i) {
+        const size_t eq = specs[i].find('=');
+        PlainAdapter ad;
+        ad.name = eq == std::string::npos ? std::string() : specs[i].substr(0, eq);
+        const std::string path = eq == std::string::npos ? std::string() : specs[i].substr(eq + 1);
+        bool name_ok = !ad.name.empty() && ad.name.size() <= 64;
+        for (char c : ad.name)
+            if (!(std::isalnum((unsigned char) c) || c == '.' || c == '_' || c == '-')) name_ok = false;
+        if (!name_ok || path.empty() || plain_find(ad.name) >= 0) {
+            err = "lora: --lora NAME=PATH, NAME unique and made of A-Z a-z 0-9 . _ - (got '" + specs[i] + "')";
+            return false;
+        }
+        std::error_code ec;
+        if (std::filesystem::is_directory(path, ec)) {
+            ad.file = (std::filesystem::path(path) / "adapter_model.safetensors").string();
+            ad.config = (std::filesystem::path(path) / "adapter_config.json").string();
+        } else {
+            ad.file = path;
+            ad.config = (std::filesystem::path(path).parent_path() / "adapter_config.json").string();
+        }
+        if (!plain_stat(ad.file, ad.stamp, ad.size, err) || !plain_read(ps, ad, read[i], err)) return false;
+        ad.key = plain_key(ad);
+        ps.adapters.push_back(ad);
+    }
+    // the arena: the union of the adapters' pairs at the largest rank
+    ps.slots.assign((size_t) g.n_layers * (size_t) LoopTarget::kCount, PlainSlot{});
+    for (const auto& one : read)
+        for (const auto& kv : one) {
+            ps.slots[kv.first].in = kv.second.in;
+            ps.slots[kv.first].out = kv.second.out;
+            ps.rank = std::max(ps.rank, kv.second.rank);
+        }
+    int hooks = 0, max_in = 0;
+    for (PlainSlot& s : ps.slots) {
+        if (s.in == 0) continue;
+        s.a = ps.floats;
+        ps.floats += (size_t) ps.rank * (size_t) s.in;
+        s.b = ps.floats;
+        ps.floats += (size_t) s.out * (size_t) ps.rank;
+        max_in = std::max(max_in, s.in);
+        ++hooks;
+    }
+    if (cudaGetDevice(&ps.device) != cudaSuccess) { err = "lora: no CUDA device"; return false; }
+    LoopAdapterStore& st = g_stores[current_dev()];
+    st.device = ps.device;
+    ps.arena = static_cast<float*>(st.alloc_dev(ps.floats * sizeof(float), err));
+    st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
+    st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
+    st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) max_in * sizeof(float), err));
+    if (!ps.arena || !st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp) return false;
+    st.max_f16_in_dim = max_in;
+    if (cublasCreate(&st.blas) != CUBLAS_STATUS_SUCCESS) st.blas = nullptr;   // the custom kernels then
+    if (cudaMemset(ps.arena, 0, ps.floats * sizeof(float)) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&ps.copy, cudaStreamNonBlocking) != cudaSuccess) {
+        err = "lora: the arena could not be set up";
+        return false;
+    }
+    st.ready = true;
+    ps.pairs.assign(ps.slots.size(), LoopLoraPair{});
+    for (size_t i = 0; i < ps.slots.size(); ++i) {
+        const PlainSlot& s = ps.slots[i];
+        if (s.in == 0) continue;
+        ps.pairs[i].a = ps.arena + s.a;
+        ps.pairs[i].b_eff = ps.arena + s.b;
+        ps.pairs[i].in_dim = s.in;
+        ps.pairs[i].out_dim = s.out;
+        ps.pairs[i].rank = ps.rank;
+    }
+    for (size_t i = 0; i < ps.adapters.size(); ++i) {
+        void* p = nullptr;
+        if (cudaMallocHost(&p, ps.floats * sizeof(float)) != cudaSuccess) { err = "lora: no pinned memory for the adapters"; return false; }
+        ps.adapters[i].image = static_cast<float*>(p);
+        if (!plain_pack(ps, read[i], ps.adapters[i].image, err)) return false;
+    }
+    ps.ready = true;
+    summary = std::to_string(ps.adapters.size()) + " (" + lora_names() + "), rank " + std::to_string(ps.rank) + ", " +
+              std::to_string(hooks) + " hooks, " + std::to_string((ps.floats * sizeof(float)) >> 20) + " MiB each";
+    return true;
+}
+
+bool lora_loaded() { return g_plain.ready; }
+
+bool lora_has(const std::string& name) { return g_plain.ready && plain_find(name) >= 0; }
+
+std::string lora_names() {
+    std::string s;
+    for (const PlainAdapter& ad : g_plain.adapters) s += (s.empty() ? "" : ",") + ad.name;
+    return s;
+}
+
+bool lora_refresh(const std::string& name, std::string& err) {
+    const int i = plain_find(name);
+    if (!g_plain.ready || i < 0) { err = "lora: no adapter '" + name + "'"; return false; }
+    PlainAdapter& ad = g_plain.adapters[(size_t) i];
+    PlainAdapter now = ad;
+    if (!plain_stat(now.file, now.stamp, now.size, err)) return false;
+    if (now.stamp == ad.stamp && now.size == ad.size) return true;
+    std::map<size_t, PlainHostPair> pairs;
+    if (!plain_read(g_plain, now, pairs, err) || !plain_pack(g_plain, pairs, ad.image, err)) return false;
+    ad.stamp = now.stamp;
+    ad.size = now.size;
+    ad.key = plain_key(ad);
+    std::fprintf(stderr, "strata: lora %s re-read from %s\n", ad.name.c_str(), ad.file.c_str());
+    return true;
+}
+
+uint64_t lora_cache_key(const std::string& name) {
+    const int i = name.empty() ? -1 : plain_find(name);
+    return i < 0 ? 0 : g_plain.adapters[(size_t) i].key;
+}
+
+bool lora_select(const std::string& name, std::string& err) {
+    PlainState& ps = g_plain;
+    if (!ps.ready) {
+        if (name.empty()) return true;
+        err = "lora: no adapters loaded";
+        return false;
+    }
+    const int want = name.empty() ? -1 : plain_find(name);
+    if (!name.empty() && want < 0) { err = "lora: no adapter '" + name + "'"; return false; }
+    const uint64_t key = want < 0 ? 0 : ps.adapters[(size_t) want].key;
+    if (want == ps.active && key == ps.active_key) return true;
+    int prev = -1;
+    cudaGetDevice(&prev);
+    cudaSetDevice(ps.device);
+    const size_t bytes = ps.floats * sizeof(float);
+    cudaError_t e = want < 0 ? cudaMemsetAsync(ps.arena, 0, bytes, ps.copy)
+                             : cudaMemcpyAsync(ps.arena, ps.adapters[(size_t) want].image, bytes, cudaMemcpyHostToDevice, ps.copy);
+    if (e == cudaSuccess) e = cudaStreamSynchronize(ps.copy);
+    if (prev >= 0) cudaSetDevice(prev);
+    if (e != cudaSuccess) { err = std::string("lora: the adapter copy failed: ") + cudaGetErrorString(e); return false; }
+    ps.active = want;
+    ps.active_key = key;
+    return true;
 }
 
 }  // namespace strata::kernels

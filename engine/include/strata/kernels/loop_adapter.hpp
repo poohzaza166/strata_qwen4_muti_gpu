@@ -139,6 +139,27 @@ bool loop_adapter_replicate(std::string& err);
 /// Free GPU memory held by the global loop adapter (safe to call on shutdown).
 void loop_adapter_free();
 
+/// Plain PEFT LoRA adapters (--lora NAME=PATH, repeatable; PATH is a PEFT directory or its adapter_model.safetensors,
+/// adapter_config.json beside it).  The adapters share one device arena laid out for the union of their (layer, target)
+/// pairs at the largest rank, hooked through LoopAdapter::lora(pass 0, ...) whenever any adapter is loaded.  Each adapter
+/// is a pinned host image of that arena; a request names one (adapter=NAME) and lora_select copies its image in between
+/// requests, so the captured graphs keep their pointers.  No adapter: the arena is all zero, the base model.
+/// Targets: in_proj_qkv, in_proj_z, out_proj (GDN; value heads re-ordered to the GGUF's tiled order), q/k/v/o_proj (QSA).
+struct LoraGeometry {
+    int64_t n_layers = 0, qsa_interval = 4, n_embd = 0, conv_channels = 0, value_dim = 0, k_heads = 1, v_heads = 1,
+            n_head = 0, head_dim = 0, n_head_kv = 0;
+};
+bool lora_load_all(const std::vector<std::string>& specs, const LoraGeometry& g, std::string& summary, std::string& err);
+bool lora_loaded();
+bool lora_has(const std::string& name);
+std::string lora_names();
+/// Re-read NAME's file when its time stamp or size changed (a trainer saved a new step); its cache key changes with it.
+bool lora_refresh(const std::string& name, std::string& err);
+/// The conversation cache's key for NAME's file as read ("" = 0, the base model's).
+uint64_t lora_cache_key(const std::string& name);
+/// Put NAME's weights in the arena ("" = all zero).  Between requests only: nothing may be running that reads it.
+bool lora_select(const std::string& name, std::string& err);
+
 /// Advance thinking-span state by one token (vllm_looped_qwen38 `compute_thinking_token_mask` semantics with
 /// `default_thinking=False, include_end_token=False`): entering `<think>` turns gating on (inclusive of `<think>`),
 /// seeing `</think>` turns gating off immediately (exclusive of `</think>`).

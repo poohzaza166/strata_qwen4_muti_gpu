@@ -1847,7 +1847,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // fork 34a35db: the GDN gates and the QSA indexer beside the projections (STRATA_SIDE_MIXER=1; 0 / unset = in line)
 #ifdef STRATA_WITH_LOOP
     const bool loop_on = loop_adapter().loaded() && !bypass_loaded_;
-    const int side_mixer_mode = loop_on ? 0 : g_side_mixer();
+    const bool lora_on = loop_on || strata::kernels::lora_loaded();   // --lora: the same hooks on pass 0
+    const int side_mixer_mode = lora_on ? 0 : g_side_mixer();
 #else
     const int side_mixer_mode = g_side_mixer();
 #endif
@@ -2370,8 +2371,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
 #ifdef STRATA_WITH_LOOP
-                const bool has_gdn_l = loop_on && loop_adapter().has_gdn_lora(pass, l);
-                const bool has_ab_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
+                const bool has_gdn_l = lora_on && loop_adapter().has_gdn_lora(pass, l);
+                const bool has_ab_l = lora_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
                                                   loop_adapter().has_lora(pass, l, LoopTarget::kGdnB));
                 const bool gdn_sidem = sidem && !has_gdn_l;
                 const bool gdn_side_proj = side_proj && !has_gdn_l;
@@ -2667,7 +2668,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 const QsaState& st = ss.qsa_states[qi];
 #ifdef STRATA_WITH_LOOP
-                const bool has_qsa_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kQsaQ) ||
+                const bool has_qsa_l = lora_on && (loop_adapter().has_lora(pass, l, LoopTarget::kQsaQ) ||
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaK) ||
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaV) ||
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaO));

@@ -1263,6 +1263,7 @@ struct Options {
     bool loop_cd_thinking = false;         ///< --loop-cd-thinking (gate LoopCD-Hidden to active <think>...</think> spans)
     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
+    std::vector<std::string> loras;        ///< --lora NAME=PATH (repeatable): PEFT LoRA adapters, a request names one (adapter=NAME)
 #endif
 };
 
@@ -4436,6 +4437,7 @@ int main(int argc, char** argv) {
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
         else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
         else if (a == "--loop-coda") o.loop_coda = next("--loop-coda");
+        else if (a == "--lora") o.loras.push_back(next("--lora"));
         else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
         else if (a == "--loop-cd-thinking") o.loop_cd_thinking = true;
         else if (a == "--loop-cd-think-ids") {
@@ -6343,6 +6345,22 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
                      o.loop_adapter.c_str());
+    }
+    if (!o.loras.empty()) {
+        if (!o.loop_adapter.empty() || o.batch > 0) {
+            std::fprintf(stderr, "strata generate: --lora does not combine with --loop-adapter or --batch > 0\n");
+            return 2;
+        }
+        strata::kernels::LoraGeometry lg;
+        lg.n_layers = g.n_layers; lg.qsa_interval = g.qsa_interval; lg.n_embd = g.n_embd;
+        lg.conv_channels = g.ssm_conv_channels; lg.value_dim = g.ssm_value_dim; lg.k_heads = g.ssm_k_heads;
+        lg.v_heads = g.ssm_v_heads; lg.n_head = g.n_head; lg.head_dim = g.head_dim; lg.n_head_kv = g.n_head_kv;
+        std::string lora_sum, lora_err;
+        if (!strata::kernels::lora_load_all(o.loras, lg, lora_sum, lora_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", lora_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: LoRA adapters %s\n", lora_sum.c_str());
     }
 #endif
     const int64_t mtp_drafter_mib =
@@ -17940,6 +17958,13 @@ int main(int argc, char** argv) {
                               lad.num_passes, (double) lad.cd_omega, lad.cd_thinking ? 1 : 0);
                 loop_info_s = lbuf;
             }
+            if (strata::kernels::lora_loaded()) {
+                if (!stages.empty()) {
+                    std::fprintf(stderr, "strata generate: --lora does not support a layer split yet\n");
+                    return 2;
+                }
+                loop_info_s += " loras=" + strata::kernels::lora_names();
+            }
 #endif
             // (#5012: experts = every routed (layer, expert) pair, so the Monitor shows "slots / experts" as a share)
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
@@ -21012,6 +21037,7 @@ int main(int argc, char** argv) {
             bool req_loop_passes_set = false;
             float req_loop_cd_omega = req_la.loaded() ? req_la.cd_omega : 0.0f;
             bool req_loop_cd_thinking = req_la.loaded() ? req_la.cd_thinking : false;
+            std::string req_adapter;   // adapter=NAME: one of the --lora adapters (absent: the base model)
 #endif
             // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
             // -1 (absent) = no LP lines, so a server that never asks sees today's output.
@@ -21070,6 +21096,7 @@ int main(int argc, char** argv) {
                     else if (key == "loop_passes") { req_loop_passes = std::atoi(tok.c_str() + eq + 1); req_loop_passes_set = true; }
                     else if (key == "loop_cd_omega") req_loop_cd_omega = fv;
                     else if (key == "loop_cd_thinking") req_loop_cd_thinking = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (key == "adapter") req_adapter = tok.substr(eq + 1);
 #endif
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
@@ -21146,6 +21173,18 @@ int main(int argc, char** argv) {
             }
             if (!req_la.loaded() || req_loop_passes <= 1) {
                 req_loop_cd_omega = 0.0f;
+            }
+            if (!req_adapter.empty()) {
+                std::string lora_err;
+                if (!strata::kernels::lora_has(req_adapter)) {
+                    std::printf("ERR adapter: no adapter '%s' (loaded: %s)\n", req_adapter.c_str(),
+                                strata::kernels::lora_names().c_str());
+                    continue;
+                }
+                if (!strata::kernels::lora_refresh(req_adapter, lora_err)) {   // a trainer saved a new step: read it
+                    std::printf("ERR adapter: %s\n", lora_err.c_str());
+                    continue;
+                }
             }
 #endif
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
@@ -21356,7 +21395,8 @@ int main(int argc, char** argv) {
             const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
 #ifdef STRATA_WITH_LOOP
             const uint64_t want_loop_key =
-                strata::kernels::loop_cache_key(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking);
+                strata::kernels::loop_cache_key(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking) ^
+                strata::kernels::lora_cache_key(req_adapter);   // --lora: another adapter's K/V and states never match
 #endif
             // the last request's final commit may still be running on the verifier's stream (set_commit_async):
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
@@ -21365,6 +21405,12 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+#ifdef STRATA_WITH_LOOP
+            if (!strata::kernels::lora_select(req_adapter, err)) {   // --lora: this request's adapter in the hooks' arena
+                std::printf("ERR %s\n", err.c_str());
+                return 1;
+            }
+#endif
             // STRATA_MTP_ROOM_MIN: this request points the prompt path's ring at the drafter's experts, if it reads
             // enough new tokens and the room applies here.  The open is below, once `read_from` is known: the
             // threshold counts the tokens the request reads, not the whole prompt (a reused conversation prefix buys
