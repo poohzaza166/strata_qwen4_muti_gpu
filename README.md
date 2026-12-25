@@ -1,3 +1,20 @@
+> [!WARNING]
+> **This is an unofficial fork of [Strata](https://github.com/Niko1221/Strata), and it is heavily vibe-coded.**
+> Most changes were written with an AI assistant and tuned for one PC: an **RTX 3060 12 GB + RTX A2000 6 GB** running
+> Qwen4-35B-A3B. Nothing else has been tested. It is not endorsed or supported by the Strata project, so please do not
+> report this fork's problems there.
+>
+> | Measured on that PC | Official Strata 0.1.79, RTX 3060 only | This fork, both cards |
+> | --- | --- | --- |
+> | Generation, 6 prompts | 74.2 tok/s | **121.7 tok/s** (+64%) |
+> | Reading a 20.7K-token prompt | about 1,800 tok/s | **about 2,290 tok/s** (+27%) |
+> | 8-turn agent test | 59.2 s | **about 42 s** (-29%) |
+>
+> The author's own runs on one machine, not independent benchmarks. [More numbers](docs/UNOFFICIAL_FORK.md#measured-on-that-pc).
+>
+> The downloads and install commands below give you **official Strata**, without this fork's changes.
+> [What is different, and how to build it](docs/UNOFFICIAL_FORK.md).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">

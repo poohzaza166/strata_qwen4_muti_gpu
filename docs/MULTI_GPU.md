@@ -1,5 +1,8 @@
 # Strata on two or more GPUs (layer split)
 
+> **Unofficial fork:** this page is official Strata's guide to the layer split. This fork's own two-card mode
+> (`--ep-device`) is described in [UNOFFICIAL_FORK.md](UNOFFICIAL_FORK.md).
+
 This page is for people with two or more graphics cards of the same make in one PC. A layer split puts one model on
 several cards. NVIDIA is described here; AMD limits and measurements are in [AMD_HIP.md](AMD_HIP.md).
 
